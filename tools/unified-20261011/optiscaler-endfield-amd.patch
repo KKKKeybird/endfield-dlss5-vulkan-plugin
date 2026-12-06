@@ -1,0 +1,607 @@
+diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
+index d1e49c0f..431c6b1c 100644
+--- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
++++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
+@@ -2,11 +2,87 @@
+ #include "FSRFG_Vk.h"
+ 
+ #include <State.h>
++#include <Util.h>
+ #include <hooks/Vulkan_Hooks.h>
+ #include <fsr4/FSR4DriverProviderVk.h>
+ 
+ #include <magic_enum.hpp>
+ 
++bool FSRFG_Vk::AmdBridgeRequested()
++{
++    return GetModuleHandleW(ENDFIELD_AMD_BRIDGE_MODULE) != nullptr &&
++           _wcsicmp(Util::ExePath().filename().c_str(), L"endfield.exe") == 0;
++}
++
++void FSRFG_Vk::SetAmdDeviceFeatures(VkInstance instance, const VkDeviceCreateInfo& info)
++{
++    _amdHost = {};
++    if (!AmdBridgeRequested())
++        return;
++    _amdHost.instance = instance;
++    for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node; node = node->pNext)
++    {
++        switch (node->sType)
++        {
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
++            _amdHost.storageBuffer16BitAccess =
++                reinterpret_cast<const VkPhysicalDeviceVulkan11Features*>(node)->storageBuffer16BitAccess;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES:
++            _amdHost.storageBuffer16BitAccess =
++                reinterpret_cast<const VkPhysicalDevice16BitStorageFeatures*>(node)->storageBuffer16BitAccess;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
++        {
++            const auto* features = reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(node);
++            _amdHost.shaderFloat16 = features->shaderFloat16;
++            _amdHost.storageBuffer8BitAccess = features->storageBuffer8BitAccess;
++            _amdHost.bufferDeviceAddress = features->bufferDeviceAddress;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
++            _amdHost.storageBuffer8BitAccess =
++                reinterpret_cast<const VkPhysicalDevice8BitStorageFeatures*>(node)->storageBuffer8BitAccess;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
++            _amdHost.shaderFloat16 =
++                reinterpret_cast<const VkPhysicalDeviceShaderFloat16Int8Features*>(node)->shaderFloat16;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
++            _amdHost.bufferDeviceAddress =
++                reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(node)->bufferDeviceAddress;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
++            _amdHost.subgroupSizeControl =
++                reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(node)->subgroupSizeControl;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES:
++            _amdHost.subgroupSizeControl =
++                reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(node)->subgroupSizeControl;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR:
++            _amdHost.cooperativeMatrix =
++                reinterpret_cast<const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(node)->cooperativeMatrix;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT:
++        {
++            const auto* features = reinterpret_cast<const VkPhysicalDeviceShaderFloat8FeaturesEXT*>(node);
++            _amdHost.shaderFloat8 = features->shaderFloat8 && features->shaderFloat8CooperativeMatrix;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR:
++        {
++            const auto* features = reinterpret_cast<const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR*>(node);
++            _amdHost.workgroupMemoryExplicitLayout = features->workgroupMemoryExplicitLayout &&
++                features->workgroupMemoryExplicitLayout8BitAccess && features->workgroupMemoryExplicitLayout16BitAccess;
++            break;
++        }
++        default:
++            break;
++        }
++    }
++}
++
+ static void fgLogCallback(uint32_t type, const wchar_t* message)
+ {
+     auto message_str = wstring_to_string(std::wstring(message));
+@@ -268,6 +344,22 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+     LOG_INFO("Using {} FG swapchain from {}", UsesDriver() ? "driver" : "SDK",
+              Util::ModulePath(_ffxSwapchain->dll).filename().string());
+ 
++    constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    _amdTransferImages = false;
++    if (UsesDriver() && _amdHost.instance != VK_NULL_HANDLE && AmdBridgeRequested() &&
++        createInfo.imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
++        (createInfo.imageFormat == VK_FORMAT_R8G8B8A8_UNORM || createInfo.imageFormat == VK_FORMAT_R8G8B8A8_SRGB ||
++         createInfo.imageFormat == VK_FORMAT_B8G8R8A8_UNORM || createInfo.imageFormat == VK_FORMAT_B8G8R8A8_SRGB))
++    {
++        VkSurfaceCapabilitiesKHR caps {};
++        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_physicalDevice, createInfo.surface, &caps) == VK_SUCCESS &&
++            (caps.supportedUsageFlags & transfer) == transfer)
++        {
++            createInfo.imageUsage |= transfer;
++            _amdTransferImages = true;
++        }
++    }
++
+     ffxCreateContextDescFrameGenerationSwapChainVersionVKV2 swapchainVersion {};
+     swapchainVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VERSION_VK_V2;
+     swapchainVersion.version = FFX_FGSWAPCHAIN_VERSION_VK_V2;
+@@ -306,6 +398,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+     }
+ 
+     auto result = _ffxSwapchain->CreateContext(&_swapChainContext, &desc.header, nullptr);
++    if (result != FFX_API_RETURN_OK && _amdTransferImages && desc.createInfo.imageUsage != pCreateInfo->imageUsage)
++    {
++        _amdTransferImages = false;
++        _swapChainContext = nullptr;
++        _swapchain = VK_NULL_HANDLE;
++        desc.createInfo.imageUsage = pCreateInfo->imageUsage;
++        LOG_WARN("AMD Bridge transfer usage unavailable, retrying vanilla FSR-FG swapchain");
++        result = _ffxSwapchain->CreateContext(&_swapChainContext, &desc.header, nullptr);
++    }
+     LOG_INFO("Swapchain context creation result: {}", FfxApiProxy::ReturnCodeToString(result));
+ 
+     if (result != FFX_API_RETURN_OK)
+@@ -323,6 +424,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+     _swapchainAllocator = pAllocator;
+     _swapchainFormat = pCreateInfo->imageFormat;
+     _swapchainExtent = pCreateInfo->imageExtent;
++    ++_amdSwapchainGeneration;
+     *pSwapchain = _swapchain;
+ 
+     return true;
+@@ -384,7 +486,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
+         else
+         {
+             _fgFramePresentId++;
+-            prepared = Dispatch(pPresentInfo);
++            prepared = Dispatch(pPresentInfo, queue == _gameQueue);
+         }
+     }
+ 
+@@ -421,6 +523,20 @@ void FSRFG_Vk::ReleaseSwapchainContext()
+ {
+     OwnedLockGuard lock(Mutex, 1);
+ 
++    if (_amdSession != nullptr)
++    {
++        // Finish both the prepare queue and driver-owned presents before retiring FFX input images.
++        const bool completed = WaitForAmdBridge();
++        if (completed)
++            _amdBridge->destroy(_amdSession);
++        else
++            LOG_ERROR("Could not drain AMD Bridge work; retaining its Vulkan objects until device teardown");
++        _amdSession = nullptr;
++        _amdWorkPending = false;
++        _amdModelPercent = 0;
++    }
++    _amdReset = true;
++    _amdTransferImages = false;
+     DestroyFGContext();
+ 
+     if (_swapChainContext != nullptr)
+@@ -718,6 +834,7 @@ void FSRFG_Vk::Activate()
+     {
+         _isActive = true;
+         _lastDispatchedFrame = 0;
++        _amdReset = true;
+     }
+ }
+ 
+@@ -795,13 +912,141 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+     state.scChanged = false;
+ }
+ 
++bool FSRFG_Vk::WaitForAmdBridge()
++{
++    if (!_amdWorkPending)
++        return true;
++    if (_swapChainContext == nullptr)
++        return false;
++
++    ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait {};
++    wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
++    if (_ffxSwapchain->Dispatch(&_swapChainContext, &wait.header) != FFX_API_RETURN_OK)
++        return false;
++
++    for (const auto fence : _fence)
++        if (fence != VK_NULL_HANDLE && vkWaitForFences(_device, 1, &fence, VK_TRUE, 1'000'000'000) != VK_SUCCESS)
++            return false;
++    _amdWorkPending = false;
++    return true;
++}
++
++void FSRFG_Vk::RecordAmdBridge(VkCommandBuffer cmd, const VkPresentInfoKHR* present, const VkFGResource& hudless,
++                              ffxConfigureDescFrameGeneration& config, bool reset)
++{
++    if (!_amdTransferImages || !UsesDriver() || _version != feature_version(4, 0, 2) ||
++        State::Instance().activeFgInput != FGInput::DLSSG || IsHdr() || present->swapchainCount != 1 ||
++        present->pSwapchains == nullptr || present->pSwapchains[0] != _swapchain || present->pImageIndices == nullptr ||
++        hudless.format != _swapchainFormat || hudless.imageWidth != _swapchainExtent.width ||
++        hudless.imageHeight != _swapchainExtent.height)
++        return;
++
++    // The provenance of a borrowed Streamline tag does not include image usage. Only read our own known copies.
++    const bool copied = _hudlessInCopy[config.frameID % BUFFER_COUNT] || OwnCopy(hudless, config.frameID % BUFFER_COUNT);
++    if (!copied)
++        return;
++
++    if (_amdBridge == nullptr)
++    {
++        const auto module = GetModuleHandleW(ENDFIELD_AMD_BRIDGE_MODULE);
++        const auto query = module == nullptr ? nullptr :
++            reinterpret_cast<PFN_EndfieldAmdBridgeGetApi>(GetProcAddress(module, ENDFIELD_AMD_BRIDGE_EXPORT));
++        if (query == nullptr)
++            return;
++        const auto* api = query(ENDFIELD_AMD_BRIDGE_ABI, sizeof(EndfieldAmdBridgeApi));
++        if (api == nullptr || api->version != ENDFIELD_AMD_BRIDGE_ABI || api->size != sizeof(*api) ||
++            !api->create || !api->record || !api->reset || !api->destroy || !api->getSettings)
++            return;
++        _amdBridge = api;
++        LOG_INFO("Endfield AMD Bridge V{} connected to native FSR-FG", api->version);
++    }
++
++    EndfieldAmdSettings settings {};
++    _amdBridge->getSettings(&settings);
++    if (!settings.enabled || settings.compareOriginal || settings.intensity == 0.0f)
++    {
++        _amdReset = true;
++        return;
++    }
++    // The bridge owns one scratch set and one output. Drain the previous consumer before recording again.
++    if (!WaitForAmdBridge())
++    {
++        LOG_WARN("Endfield AMD Bridge skipped: driver could not confirm previous present completion");
++        return;
++    }
++    if (_amdSession != nullptr && _amdModelPercent != settings.modelPercent)
++    {
++        _amdBridge->destroy(_amdSession);
++        _amdSession = nullptr;
++        _amdReset = true;
++        return;
++    }
++    if (_amdSession == nullptr)
++    {
++        _amdHost.physicalDevice = _physicalDevice;
++        _amdHost.device = _device;
++        _amdHost.queue = _gameQueue;
++        _amdHost.queueFamily = _gameQueueFamily;
++        _amdSession = _amdBridge->create(&_amdHost);
++        if (_amdSession == nullptr)
++            return;
++        _amdModelPercent = settings.modelPercent;
++    }
++
++    uint32_t count = 0;
++    if (GetSwapchainImages(_device, _swapchain, &count, nullptr) != VK_SUCCESS ||
++        count == 0 || present->pImageIndices[0] >= count)
++        return;
++    std::vector<VkImage> images(count);
++    if (GetSwapchainImages(_device, _swapchain, &count, images.data()) != VK_SUCCESS ||
++        present->pImageIndices[0] >= count)
++        return;
++
++    const auto rect = config.generationRect;
++    if (rect.left < 0 || rect.top < 0 || rect.width < 0 || rect.height < 0)
++        return;
++    EndfieldAmdFrame frame {};
++    frame.frameId = config.frameID;
++    frame.swapchainGeneration = _amdSwapchainGeneration;
++    frame.imageIndex = present->pImageIndices[0];
++    frame.commandBuffer = cmd;
++    frame.realColor = images[frame.imageIndex];
++    frame.realLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    frame.hudlessColor = hudless.image;
++    frame.hudlessLayout = hudless.layout;
++    frame.format = _swapchainFormat;
++    frame.extent = _swapchainExtent;
++    frame.region = { { rect.left, rect.top },
++                     { static_cast<uint32_t>(rect.width), static_cast<uint32_t>(rect.height) } };
++    if (rect.width == 0 && rect.height == 0)
++        frame.region = { {}, _swapchainExtent };
++    frame.reset = _amdReset || reset;
++
++    EndfieldAmdOutput output {};
++    if (_amdBridge->record(_amdSession, &frame, &output) == 0)
++        return;
++    const auto state = GetFfxState(output.layout);
++    if (!state || output.hudlessColor == VK_NULL_HANDLE)
++        return;
++    VkFGResource enhanced = hudless;
++    enhanced.image = output.hudlessColor;
++    enhanced.view = VK_NULL_HANDLE;
++    enhanced.layout = output.layout;
++    config.HUDLessColor = GetFfxResource(enhanced, state.value());
++    config.allowAsyncWorkloads = false;
++    _hudlessInCopy[config.frameID % BUFFER_COUNT] = false;
++    _amdReset = false;
++    LOG_DEBUG("Endfield AMD NR recorded: frame {}, image {}, rect {}x{}+{}+{}", frame.frameId, frame.imageIndex,
++              frame.region.extent.width, frame.region.extent.height, frame.region.offset.x, frame.region.offset.y);
++}
++
+ bool FSRFG_Vk::Present()
+ {
+     // Done in QueuePresent, the prepare has to wait for the present's semaphores
+     return false;
+ }
+ 
+-VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
++VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo, bool onGameQueue)
+ {
+     if (_fgContext == nullptr)
+         return VK_NULL_HANDLE;
+@@ -885,7 +1130,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+ 
+     _hudlessInCopy[fIndex] = false;
+ 
+-    if (auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex); hudless && fitsSwapchain)
++    auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
++    if (hudless && fitsSwapchain)
+     {
+         // FFX only accepts a few formats close to the swapchain's, converting avoids that.
+         // The HUD shaders change and read our copy.
+@@ -921,6 +1167,13 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+     fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
+     fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
+ 
++    const auto originalHudless = fgConfig.HUDLessColor;
++    if (onGameQueue && hudless && originalHudless.resource != nullptr &&
++        (willDispatchFrame == _frameCount || willDispatchFrame == _presentFrame))
++    {
++        RecordAmdBridge(cmdBuffer, pPresentInfo, *hudless, fgConfig, _reset[fIndex] != 0);
++    }
++
+     fgConfig.frameGenerationCallbackUserContext = this;
+     fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
+     { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
+@@ -931,7 +1184,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+ 
+     // The begun command buffer is just reset on the next use
+     if (result != FFX_API_RETURN_OK || !_isActive)
++    {
++        if (originalHudless.resource != fgConfig.HUDLessColor.resource)
++        {
++            fgConfig.HUDLessColor = originalHudless;
++            _ffx->Configure(&_fgContext, &fgConfig.header);
++        }
++        _amdReset = true;
+         return VK_NULL_HANDLE;
++    }
+ 
+     ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
+     dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
+@@ -979,6 +1240,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+     LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
+               fIndex);
+ 
++    if (result != FFX_API_RETURN_OK && originalHudless.resource != fgConfig.HUDLessColor.resource)
++    {
++        fgConfig.HUDLessColor = originalHudless;
++        _ffx->Configure(&_fgContext, &fgConfig.header);
++        _amdReset = true;
++        return VK_NULL_HANDLE;
++    }
++
+     ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
+     ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
+ 
+@@ -1001,10 +1270,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+ 
+     if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
+     {
++        if (originalHudless.resource != fgConfig.HUDLessColor.resource)
++        {
++            fgConfig.HUDLessColor = originalHudless;
++            _ffx->Configure(&_fgContext, &fgConfig.header);
++        }
++        _amdReset = true;
+         LOG_ERROR("vkQueueSubmit error: {}", magic_enum::enum_name(submitResult));
+         return VK_NULL_HANDLE;
+     }
+ 
++    if (_amdSession != nullptr)
++        _amdWorkPending = true; // A bypass can still contain private scratch commands.
+     UiUnblendSubmitted(fIndex, unblended);
+ 
+     return _preparedSemaphore[fIndex];
+diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.h b/OptiScaler/framegen/ffx/FSRFG_Vk.h
+index 209c299c..6732d21c 100644
+--- a/OptiScaler/framegen/ffx/FSRFG_Vk.h
++++ b/OptiScaler/framegen/ffx/FSRFG_Vk.h
+@@ -4,6 +4,7 @@
+ #include <proxies/FfxApi_Proxy.h>
+ #include <shaders/hud_copy/HudCopy_Vk.h>
+ #include <shaders/hudless_compare_compute/HCC_Vk.h>
++#include "endfield-amd-bridge.h"
+ 
+ // FSR 3.1 FG from the FFX SDK 1.1.4, the last one with Vulkan support,
+ // or ML FG (FSR 4) with its swapchain from the AMD Vulkan driver
+@@ -64,6 +65,18 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+ 
+     // Signaled by the prepare after the game's present semaphores, the present waits for it
+     VkSemaphore _preparedSemaphore[BUFFER_COUNT] {};
++    EndfieldAmdHost _amdHost {};
++    const EndfieldAmdBridgeApi* _amdBridge = nullptr;
++    void* _amdSession = nullptr;
++    uint64_t _amdSwapchainGeneration = 0;
++    uint32_t _amdModelPercent = 0;
++    bool _amdTransferImages = false;
++    bool _amdWorkPending = false;
++    bool _amdReset = true;
++
++    bool WaitForAmdBridge();
++    void RecordAmdBridge(VkCommandBuffer cmd, const VkPresentInfoKHR* present, const VkFGResource& hudless,
++                         ffxConfigureDescFrameGeneration& config, bool reset);
+ 
+     void CreateContext();
+     void QueryVersions();
+@@ -73,7 +86,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+     ffxReturnCode_t ConfigureEnabled(bool enabled);
+     void ConfigureFramePaceTuning();
+ 
+-    VkSemaphore Dispatch(const VkPresentInfoKHR* pPresentInfo);
++    VkSemaphore Dispatch(const VkPresentInfoKHR* pPresentInfo, bool onGameQueue);
+     ffxReturnCode_t DispatchCallback(ffxDispatchDescFrameGeneration* params);
+     void DispatchHudShaders(ffxDispatchDescFrameGeneration* params);
+     VkImageView PresentView(VkImage image);
+@@ -87,6 +100,8 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+     feature_version Version() override final { return _version; }
+ 
+     bool Present() override final;
++    static bool AmdBridgeRequested();
++    void SetAmdDeviceFeatures(VkInstance instance, const VkDeviceCreateInfo& info);
+     void Activate() override final;
+     void Deactivate() override final;
+     void DestroyFGContext() override final;
+diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
+index ea9208cc..14e4fcdf 100644
+--- a/OptiScaler/hooks/Vulkan_Hooks.cpp
++++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
+@@ -793,6 +793,9 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
+         timelineSemaphoresEnabled = TimelineSemaphoresEnabled(&localCreateInfo);
+ 
+         result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
++        if (result == VK_SUCCESS && FSRFG_Vk::AmdBridgeRequested())
++            if (auto* ffx = dynamic_cast<FSRFG_Vk*>(fg))
++                ffx->SetAmdDeviceFeatures(physicalDeviceInstance, localCreateInfo);
+     }
+ 
+     if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
+diff --git a/OptiScaler/spoofing/Vulkan_Spoofing.cpp b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
+index b8caf9f4..8709efc2 100644
+--- a/OptiScaler/spoofing/Vulkan_Spoofing.cpp
++++ b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <proxies/KernelBase_Proxy.h>
+ #include <hooks/VulkanwDx12_Hooks.h>
++#include <framegen/ffx/FSRFG_Vk.h>
+ 
+ #include <magic_enum.hpp>
+ 
+@@ -537,6 +538,11 @@ struct VulkanDeviceFeatureState::Impl
+ 
+     VkPhysicalDeviceFeatures2 features2 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+     VkPhysicalDeviceVulkan12Features vulkan12Features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
++    VkPhysicalDeviceVulkan11Features amdVulkan11Features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
++    VkPhysicalDevice16BitStorageFeatures amdStorage16 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
++    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR amdWorkgroup {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR
++    };
+     VkPhysicalDeviceVulkan13Features vulkan13Features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+     VkPhysicalDeviceVulkan14Features vulkan14Features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES };
+     VkPhysicalDeviceFeatures coreFeatures {};
+@@ -934,6 +940,26 @@ struct VulkanDeviceFeatureState::Impl
+         EnableVulkan13Features(physicalDevice);
+         EnableVulkan14Features(physicalDevice);
+         EnableExtensionFeatures(physicalDevice);
++        if (FSRFG_Vk::AmdBridgeRequested() && State::Instance().activeFgOutput == FGOutput::FSRFG)
++        {
++            if (const auto* existing = FindFeatureStruct<VkPhysicalDeviceVulkan11Features>(
++                    pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES))
++            {
++                const auto supported = GetSupportedFeatureStruct(getFeatures2, physicalDevice, amdVulkan11Features);
++                EnableExistingFeature(modifiedFeatures, const_cast<VkPhysicalDeviceVulkan11Features*>(existing),
++                                      amdVulkan11Features, &VkPhysicalDeviceVulkan11Features::storageBuffer16BitAccess,
++                                      supported.storageBuffer16BitAccess);
++            }
++            else if (apiVersion >= VK_API_VERSION_1_1)
++                EnableFeatureStruct(pCreateInfo, getFeatures2, physicalDevice, modifiedFeatures, amdStorage16,
++                                    &VkPhysicalDevice16BitStorageFeatures::storageBuffer16BitAccess);
++
++            if (HasExtension(pCreateInfo, VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME))
++                EnableFeatureStruct(pCreateInfo, getFeatures2, physicalDevice, modifiedFeatures, amdWorkgroup,
++                                    &VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::workgroupMemoryExplicitLayout,
++                                    &VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::workgroupMemoryExplicitLayout8BitAccess,
++                                    &VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::workgroupMemoryExplicitLayout16BitAccess);
++        }
+     }
+ };
+ 
+@@ -1234,6 +1260,9 @@ VkResult VulkanSpoofing::hkvkCreateDevice(VkPhysicalDevice physicalDevice, VkDev
+         for (const auto* extension : ffxFeatureExtensions)
+             addExtension(extension);
+ 
++        if (FSRFG_Vk::AmdBridgeRequested() && State::Instance().activeFgOutput == FGOutput::FSRFG)
++            addExtension(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
++
+         // Element coordinates and more for cooperative matrices, only on top of the base extension
+         if (HasExtension(newExtensionList, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
+             addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
+diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
+new file mode 100644
+index 00000000..6473ed3b
+--- /dev/null
++++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <stdint.h>
++#include <vulkan/vulkan.h>
++
++#define ENDFIELD_AMD_BRIDGE_ABI 1u
++#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
++#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct EndfieldAmdHost {
++    VkInstance instance;
++    VkPhysicalDevice physicalDevice;
++    VkDevice device;
++    VkQueue queue;
++    uint32_t queueFamily;
++    // Capabilities enabled on the logical device, not merely supported by the adapter.
++    VkBool32 shaderFloat16;
++    VkBool32 storageBuffer16BitAccess;
++    VkBool32 storageBuffer8BitAccess;
++    VkBool32 shaderFloat8;
++    VkBool32 cooperativeMatrix;
++    VkBool32 subgroupSizeControl;
++    VkBool32 workgroupMemoryExplicitLayout;
++    VkBool32 bufferDeviceAddress;
++} EndfieldAmdHost;
++
++typedef struct EndfieldAmdFrame {
++    uint64_t frameId;
++    uint64_t swapchainGeneration;
++    uint32_t imageIndex;
++    VkCommandBuffer commandBuffer;
++    VkImage realColor;
++    VkImageLayout realLayout;
++    VkImage hudlessColor;
++    VkImageLayout hudlessLayout;
++    VkFormat format;
++    VkExtent2D extent;
++    VkRect2D region;
++    VkBool32 reset;
++} EndfieldAmdFrame;
++
++typedef struct EndfieldAmdOutput {
++    VkImage hudlessColor;
++    VkImageLayout layout;
++} EndfieldAmdOutput;
++
++typedef struct EndfieldAmdSettings {
++    uint32_t enabled;
++    uint32_t compareOriginal;
++    uint32_t modelPercent;
++    float intensity;
++    float localTone;
++    float localStructure;
++    uint32_t characterMask;
++} EndfieldAmdSettings;
++
++typedef struct EndfieldAmdBridgeApi {
++    uint32_t version;
++    uint32_t size;
++    // All context operations run on the serialized host render path.
++    void* (VKAPI_PTR *create)(const EndfieldAmdHost*);
++    // Zero preserves vanilla FG. The plug-in may have recorded private scratch work.
++    // A successful record restores both borrowed images to their incoming layouts.
++    // Until the host drains GPU work, the provider may not free its returned image.
++    uint32_t (VKAPI_PTR *record)(void*, const EndfieldAmdFrame*, EndfieldAmdOutput*);
++    void (VKAPI_PTR *reset)(void*);
++    void (VKAPI_PTR *destroy)(void*);
++    // Settings and the status copy are safe to call from the overlay thread.
++    void (VKAPI_PTR *getSettings)(EndfieldAmdSettings*);
++    void (VKAPI_PTR *setSettings)(const EndfieldAmdSettings*);
++    void (VKAPI_PTR *getStatus)(char*, uint32_t);
++} EndfieldAmdBridgeApi;
++
++typedef const EndfieldAmdBridgeApi* (VKAPI_PTR *PFN_EndfieldAmdBridgeGetApi)(uint32_t, uint32_t);
++
++#ifdef __cplusplus
++}
++#endif

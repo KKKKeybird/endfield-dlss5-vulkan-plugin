@@ -1,0 +1,57 @@
+name: AMD Vulkan build
+on:
+  push:
+    branches: [amd-vulkan-optiscaler]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Fetch pinned dependencies
+        shell: pwsh
+        run: |
+          git init OptiScaler
+          git -C OptiScaler fetch --depth 1 https://github.com/optiscaler/OptiScaler.git f20aa6b9a068a9f6f90598baa02cd251297446b4
+          git -C OptiScaler checkout --detach FETCH_HEAD
+          git -C OptiScaler submodule update --init --depth 1 --jobs 5
+          git clone --depth 1 --branch v0.1.0-hotfix https://gitlab.com/mochizuki0323/DLSSNR-AMD.git MochiNR
+          $patch = (Resolve-Path 'tools/unified-20261011/optiscaler-endfield-amd.patch').Path
+          git -C OptiScaler apply --check $patch
+          git -C OptiScaler apply $patch
+      - name: Build patched OptiScaler
+        shell: pwsh
+        working-directory: OptiScaler
+        run: msbuild OptiScaler.sln /m /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+      - name: Fetch Bridge toolchain
+        shell: pwsh
+        run: |
+          curl.exe -fLsS https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-x86_64.zip -o compiler.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar.exe -xf compiler.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          curl.exe -fLsS https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip -o glslang.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory glslang | Out-Null
+          tar.exe -xf glslang.zip -C glslang
+      - name: Build the Bridge, ReShade panel and standalone smoke executable
+        shell: pwsh
+        run: |
+          ./tools/unified-20261011/build-amd.ps1 -MochiSource MochiNR -OptiSource OptiScaler `
+            -Compiler ./llvm-mingw-20261202-ucrt-x86_64/bin/clang++.exe -Glslang ./glslang/bin/glslang.exe `
+            -OutDir amd-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: endfield-amd-vulkan-development
+          if-no-files-found: error
+          path: |
+            OptiScaler/x64/Release/a/*.dll
+            OptiScaler/LICENSE
+            amd-build/endfield-amd-bridge.asi
+            amd-build/endfield-amd-composite.spv
+            amd-build/endfield-amd-panel.addon64
+            amd-build/endfield-amd-smoke.exe
+            amd-build/mochinr-source/LICENSE

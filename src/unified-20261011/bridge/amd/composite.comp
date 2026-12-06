@@ -1,0 +1,36 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0, rgba8) uniform readonly image2D realFrame;
+layout(set=0, binding=1, rgba8) uniform readonly image2D scene;
+layout(set=0, binding=2, rgba8) uniform image2D enhanced;
+layout(set=0, binding=3, rgba8) uniform writeonly image2D composed;
+layout(set=0, binding=4, std430) buffer Differences { uint count; } diff;
+layout(push_constant) uniform Region { ivec4 rect; uint compose; } pc;
+
+bool differs(ivec2 p) {
+    return any(greaterThan(abs(imageLoad(realFrame,p).rgb - imageLoad(scene,p).rgb),vec3(2.5/255.0)));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(realFrame);
+    if (any(greaterThanEqual(p,size))) return;
+    bool inside = all(greaterThanEqual(p,pc.rect.xy)) && all(lessThan(p,pc.rect.xy+pc.rect.zw));
+    if (pc.compose == 0) {
+        if (inside && differs(p)) atomicAdd(diff.count,1);
+        return;
+    }
+    // Large disagreement is a conservative indication of a stale or differently graded scene.
+    bool accepted = diff.count < uint(pc.rect.z)*uint(pc.rect.w)/4u;
+    vec4 present = imageLoad(realFrame,p);
+    vec4 clean = imageLoad(scene,p);
+    vec4 result = inside && accepted ? imageLoad(enhanced,p) : clean;
+    imageStore(enhanced,p,result);
+    bool protect = false;
+    if (inside && accepted) {
+        for (int y=-1;y<=1;++y)
+            for (int x=-1;x<=1;++x)
+                protect = protect || differs(clamp(p+ivec2(x,y),ivec2(0),size-1));
+    }
+    imageStore(composed,p,inside && accepted && !protect ? vec4(result.rgb,present.a) : present);
+}

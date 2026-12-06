@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+#define ENDFIELD_AMD_BRIDGE_ABI 1u
+#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
+#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct EndfieldAmdHost {
+    VkInstance instance;
+    VkPhysicalDevice physicalDevice;
+    VkDevice device;
+    VkQueue queue;
+    uint32_t queueFamily;
+    // Capabilities enabled on the logical device, not merely supported by the adapter.
+    VkBool32 shaderFloat16;
+    VkBool32 storageBuffer16BitAccess;
+    VkBool32 storageBuffer8BitAccess;
+    VkBool32 shaderFloat8;
+    VkBool32 cooperativeMatrix;
+    VkBool32 subgroupSizeControl;
+    VkBool32 workgroupMemoryExplicitLayout;
+    VkBool32 bufferDeviceAddress;
+} EndfieldAmdHost;
+
+typedef struct EndfieldAmdFrame {
+    uint64_t frameId;
+    uint64_t swapchainGeneration;
+    uint32_t imageIndex;
+    VkCommandBuffer commandBuffer;
+    VkImage realColor;
+    VkImageLayout realLayout;
+    VkImage hudlessColor;
+    VkImageLayout hudlessLayout;
+    VkFormat format;
+    VkExtent2D extent;
+    VkRect2D region;
+    VkBool32 reset;
+} EndfieldAmdFrame;
+
+typedef struct EndfieldAmdOutput {
+    VkImage hudlessColor;
+    VkImageLayout layout;
+} EndfieldAmdOutput;
+
+typedef struct EndfieldAmdSettings {
+    uint32_t enabled;
+    uint32_t compareOriginal;
+    uint32_t modelPercent;
+    float intensity;
+    float localTone;
+    float localStructure;
+    uint32_t characterMask;
+} EndfieldAmdSettings;
+
+typedef struct EndfieldAmdBridgeApi {
+    uint32_t version;
+    uint32_t size;
+    // All context operations run on the serialized host render path.
+    void* (VKAPI_PTR *create)(const EndfieldAmdHost*);
+    // Zero preserves vanilla FG. The plug-in may have recorded private scratch work.
+    // A successful record restores both borrowed images to their incoming layouts.
+    // Until the host drains GPU work, the provider may not free its returned image.
+    uint32_t (VKAPI_PTR *record)(void*, const EndfieldAmdFrame*, EndfieldAmdOutput*);
+    void (VKAPI_PTR *reset)(void*);
+    void (VKAPI_PTR *destroy)(void*);
+    // Settings and the status copy are safe to call from the overlay thread.
+    void (VKAPI_PTR *getSettings)(EndfieldAmdSettings*);
+    void (VKAPI_PTR *setSettings)(const EndfieldAmdSettings*);
+    void (VKAPI_PTR *getStatus)(char*, uint32_t);
+} EndfieldAmdBridgeApi;
+
+typedef const EndfieldAmdBridgeApi* (VKAPI_PTR *PFN_EndfieldAmdBridgeGetApi)(uint32_t, uint32_t);
+
+#ifdef __cplusplus
+}
+#endif
