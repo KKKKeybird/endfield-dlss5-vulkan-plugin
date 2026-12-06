@@ -2,10 +2,12 @@
 #include "../../common/endfield-amd-bridge.h"
 #include "nrvk.hpp"
 #include <windows.h>
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <vector>
 
-int main() {
+int main(int argc,char** argv) {
     auto dll = LoadLibraryW(ENDFIELD_AMD_BRIDGE_MODULE);
     if (!dll) { std::fprintf(stderr,"LoadLibrary: %lu\n",GetLastError()); return 1; }
     auto get = reinterpret_cast<PFN_EndfieldAmdBridgeGetApi>(GetProcAddress(dll,ENDFIELD_AMD_BRIDGE_EXPORT));
@@ -28,45 +30,63 @@ int main() {
         if (settings.enabled) throw std::runtime_error("NR must default to off");
         settings.enabled = 1;
         api->setSettings(&settings);
-        for (uint32_t size : {128u, 192u}) {
+        const uint32_t displayWidth = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[1])) : 128;
+        const uint32_t displayHeight = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 128;
+        const std::array<VkExtent2D,2> extents{{{displayWidth,displayHeight},{192,192}}};
+        for (const auto& extent : extents) {
+            const uint32_t width = extent.width;
+            const uint32_t height = extent.height;
+            if (!bridge || width < 32 || height < 32 || width > 4096 || height > 4096)
+                throw std::runtime_error("Invalid bridge or test extent");
             const auto fmt = VK_FORMAT_R8G8B8A8_UNORM;
-            auto real = vk.image(size,size,fmt,false);
-            auto hudless = vk.image(size,size,fmt,false);
-            std::vector<uint8_t> clean(size*size*4);
-            for (uint32_t i=0; i<size*size; ++i) {
-                clean[i*4] = static_cast<uint8_t>(32+i%size);
-                clean[i*4+1] = static_cast<uint8_t>(24+i/size);
+            auto real = vk.image(width,height,fmt,false);
+            auto hudless = vk.image(width,height,fmt,false);
+            std::vector<uint8_t> clean(size_t(width)*height*4);
+            for (uint32_t i=0; i<width*height; ++i) {
+                clean[i*4] = static_cast<uint8_t>(32+i%width*128/width);
+                clean[i*4+1] = static_cast<uint8_t>(24+i/width*160/height);
                 clean[i*4+2] = 113; clean[i*4+3] = 255;
             }
             auto original = clean;
-            for (uint32_t x=0; x<8; ++x) original[(size+1+x)*4] = 255;
+            for (uint32_t x=0; x<8; ++x) original[(width+1+x)*4] = 255;
             vk.upload(hudless,clean.data(),clean.size());
             vk.upload(real,original.data(),original.size());
-            for (uint64_t frameId=1; frameId<4; ++frameId) {
-                vk.upload(real,original.data(),original.size());
+            for (uint64_t frameId=1; frameId<6; ++frameId) {
+                settings.compareOriginal = frameId == 5;
+                const bool differentScene = frameId == 4;
+                api->setSettings(&settings);
+                auto input = original;
+                if (differentScene)
+                    for (size_t pixel=0; pixel<input.size(); pixel+=4) input[pixel+2] = 255;
+                vk.upload(real,input.data(),input.size());
                 EndfieldAmdOutput output{};
                 uint32_t recorded = 0;
                 vk.one_shot([&](VkCommandBuffer cmd) {
                     EndfieldAmdFrame frame{};
-                    frame.frameId = frameId; frame.swapchainGeneration = size;
+                    frame.frameId = frameId; frame.swapchainGeneration = width;
                     frame.commandBuffer = cmd; frame.realColor = real.handle; frame.realLayout = real.layout;
                     frame.hudlessColor = hudless.handle; frame.hudlessLayout = hudless.layout;
-                    frame.format = fmt; frame.extent = {size,size}; frame.region = {{0,0},{size,size}};
+                    frame.format = fmt; frame.extent = extent;
+                    frame.region = {{0,0},{width,height-4}};
                     recorded = api->record(bridge,&frame,&output);
                 });
                 char status[1024]{};
                 api->getStatus(status,sizeof(status));
-                std::printf("%u frame %llu recorded=%u: %s\n",size,(unsigned long long)frameId,recorded,status);
-                if (!recorded || !output.hudlessColor) throw std::runtime_error(status);
+                std::printf("%ux%u frame %llu recorded=%u: %s\n",width,height,
+                            (unsigned long long)frameId,recorded,status);
+                if (settings.compareOriginal ? recorded != 0 : (!recorded || !output.hudlessColor))
+                    throw std::runtime_error(status);
                 std::vector<uint8_t> result(original.size());
                 vk.download(real,result.data(),result.size());
-                if (result == original || result[(size+1)*4] != 255)
+                const bool expectedEdit = !differentScene && !settings.compareOriginal;
+                if ((result != input) != expectedEdit || result[(width+1)*4] != 255 ||
+                    !std::equal(result.end()-4*width,result.end(),input.end()-4*width))
                     throw std::runtime_error("NR output or HUD mask mismatch");
             }
             api->destroy(bridge);
             vk.destroy(hudless);
             vk.destroy(real);
-            if (size == 128) bridge = api->create(&host);
+            bridge = &extent != &extents.back() ? api->create(&host) : nullptr;
         }
         vk.destroy();
         FreeLibrary(dll);
