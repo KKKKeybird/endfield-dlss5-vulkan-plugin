@@ -1,5 +1,5 @@
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..431c6b1c 100644
+index d1e49c0f..4816e219 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,87 @@
@@ -175,7 +175,7 @@ index d1e49c0f..431c6b1c 100644
      }
  }
  
-@@ -795,13 +912,141 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +912,144 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
  
@@ -290,8 +290,11 @@ index d1e49c0f..431c6b1c 100644
 +    frame.reset = _amdReset || reset;
 +
 +    EndfieldAmdOutput output {};
-+    if (_amdBridge->record(_amdSession, &frame, &output) == 0)
-+        return;
++    {
++        ScopedSkipSpoofingThread skipSpoofing {};
++        if (_amdBridge->record(_amdSession, &frame, &output) == 0)
++            return;
++    }
 +    const auto state = GetFfxState(output.layout);
 +    if (!state || output.hudlessColor == VK_NULL_HANDLE)
 +        return;
@@ -318,7 +321,7 @@ index d1e49c0f..431c6b1c 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1130,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -885,7 +1133,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      _hudlessInCopy[fIndex] = false;
  
@@ -328,7 +331,7 @@ index d1e49c0f..431c6b1c 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1167,13 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1170,13 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
  
@@ -342,7 +345,7 @@ index d1e49c0f..431c6b1c 100644
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1184,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1187,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -358,7 +361,7 @@ index d1e49c0f..431c6b1c 100644
  
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1240,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1243,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
  
@@ -373,7 +376,7 @@ index d1e49c0f..431c6b1c 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
  
-@@ -1001,10 +1270,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1273,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -392,6 +395,15 @@ index d1e49c0f..431c6b1c 100644
      UiUnblendSubmitted(fIndex, unblended);
  
      return _preparedSemaphore[fIndex];
+@@ -1042,6 +1322,8 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+ 
+     DispatchHudShaders(params);
+ 
++    LOG_TRACE("FG callback: frame {}, generated {}", params->frameID, params->numGeneratedFrames);
++
+     return _ffx->Dispatch(&_fgContext, &params->header);
+ }
+ 
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.h b/OptiScaler/framegen/ffx/FSRFG_Vk.h
 index 209c299c..6732d21c 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.h
@@ -456,7 +468,7 @@ index ea9208cc..14e4fcdf 100644
  
      if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
 diff --git a/OptiScaler/spoofing/Vulkan_Spoofing.cpp b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
-index b8caf9f4..8709efc2 100644
+index b8caf9f4..5d105f79 100644
 --- a/OptiScaler/spoofing/Vulkan_Spoofing.cpp
 +++ b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
 @@ -6,6 +6,7 @@
@@ -479,7 +491,17 @@ index b8caf9f4..8709efc2 100644
      VkPhysicalDeviceVulkan13Features vulkan13Features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
      VkPhysicalDeviceVulkan14Features vulkan14Features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES };
      VkPhysicalDeviceFeatures coreFeatures {};
-@@ -934,6 +940,26 @@ struct VulkanDeviceFeatureState::Impl
+@@ -605,7 +611,8 @@ struct VulkanDeviceFeatureState::Impl
+             pCreateInfo->pNext, features2, vulkan12Features, vulkan13Features, shaderFloat16Int8, storage8Bit,
+             descriptorIndexing, bufferDeviceAddress, vulkanMemoryModel, synchronization2, subgroupSizeControl,
+             timelineSemaphore, descriptorBuffer, shaderFloat8, cooperativeMatrix, cooperativeMatrix2,
+-            cooperativeMatrixMaintenance1, computeShaderDerivatives, integerDotProduct, fifoLatestReady);
++            cooperativeMatrixMaintenance1, computeShaderDerivatives, integerDotProduct, fifoLatestReady,
++            amdVulkan11Features, amdStorage16, amdWorkgroup);
+     }
+ 
+     bool CanUpgradeExtBufferDeviceAddress(VkPhysicalDevice physicalDevice)
+@@ -934,6 +941,26 @@ struct VulkanDeviceFeatureState::Impl
          EnableVulkan13Features(physicalDevice);
          EnableVulkan14Features(physicalDevice);
          EnableExtensionFeatures(physicalDevice);
@@ -506,7 +528,7 @@ index b8caf9f4..8709efc2 100644
      }
  };
  
-@@ -1234,6 +1260,9 @@ VkResult VulkanSpoofing::hkvkCreateDevice(VkPhysicalDevice physicalDevice, VkDev
+@@ -1234,6 +1261,9 @@ VkResult VulkanSpoofing::hkvkCreateDevice(VkPhysicalDevice physicalDevice, VkDev
          for (const auto* extension : ffxFeatureExtensions)
              addExtension(extension);
  
