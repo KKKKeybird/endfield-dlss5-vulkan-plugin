@@ -1,5 +1,29 @@
+diff --git a/OptiScaler/framegen/IFGFeature_Vk.cpp b/OptiScaler/framegen/IFGFeature_Vk.cpp
+index 667d74ab..a8030e7f 100644
+--- a/OptiScaler/framegen/IFGFeature_Vk.cpp
++++ b/OptiScaler/framegen/IFGFeature_Vk.cpp
+@@ -383,6 +383,7 @@ bool IFGFeature_Vk::CopyImage(VkCommandBuffer cmdBuffer, VkFGResource& resource,
+     resource.view = copy.view;
+     resource.format = copy.format;
+     resource.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    resource.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+ 
+     return true;
+ }
+diff --git a/OptiScaler/framegen/IFGFeature_Vk.h b/OptiScaler/framegen/IFGFeature_Vk.h
+index 3d53f80b..e32d056f 100644
+--- a/OptiScaler/framegen/IFGFeature_Vk.h
++++ b/OptiScaler/framegen/IFGFeature_Vk.h
+@@ -14,6 +14,7 @@ struct VkFGResource
+     VkImageView view = VK_NULL_HANDLE; // Sampled view of the image, if the input or a copy has one
+     VkFormat format = VK_FORMAT_UNDEFINED;
+     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
++    VkImageUsageFlags usage = 0; // Unknown unless the producer includes Vulkan usage flags.
+     uint32_t imageWidth = 0; // Whole image
+     uint32_t imageHeight = 0;
+     uint32_t width = 0; // Used area
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..15085070 100644
+index d1e49c0f..3b4a83ae 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,89 @@
@@ -92,7 +116,7 @@ index d1e49c0f..15085070 100644
  static void fgLogCallback(uint32_t type, const wchar_t* message)
  {
      auto message_str = wstring_to_string(std::wstring(message));
-@@ -268,6 +346,23 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -268,6 +346,27 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      LOG_INFO("Using {} FG swapchain from {}", UsesDriver() ? "driver" : "SDK",
               Util::ModulePath(_ffxSwapchain->dll).filename().string());
  
@@ -108,15 +132,19 @@ index d1e49c0f..15085070 100644
 +        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_physicalDevice, createInfo.surface, &caps) == VK_SUCCESS &&
 +            (caps.supportedUsageFlags & transfer) == transfer)
 +        {
++            const auto originalUsage = createInfo.imageUsage;
 +            createInfo.imageUsage |= transfer;
 +            _amdTransferImages = true;
++            LOG_INFO("Endfield AMD NR swapchain usage: {:X} -> {:X}", originalUsage, createInfo.imageUsage);
 +        }
++        else
++            LOG_INFO("Endfield AMD NR unavailable: surface has no confirmed transfer source/destination support");
 +    }
 +
      ffxCreateContextDescFrameGenerationSwapChainVersionVKV2 swapchainVersion {};
      swapchainVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VERSION_VK_V2;
      swapchainVersion.version = FFX_FGSWAPCHAIN_VERSION_VK_V2;
-@@ -306,6 +401,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -306,6 +405,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      }
  
      auto result = _ffxSwapchain->CreateContext(&_swapChainContext, &desc.header, nullptr);
@@ -132,7 +160,7 @@ index d1e49c0f..15085070 100644
      LOG_INFO("Swapchain context creation result: {}", FfxApiProxy::ReturnCodeToString(result));
  
      if (result != FFX_API_RETURN_OK)
-@@ -323,6 +427,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -323,6 +431,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      _swapchainAllocator = pAllocator;
      _swapchainFormat = pCreateInfo->imageFormat;
      _swapchainExtent = pCreateInfo->imageExtent;
@@ -140,7 +168,7 @@ index d1e49c0f..15085070 100644
      *pSwapchain = _swapchain;
  
      return true;
-@@ -384,7 +489,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
+@@ -384,7 +493,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
          else
          {
              _fgFramePresentId++;
@@ -149,7 +177,7 @@ index d1e49c0f..15085070 100644
          }
      }
  
-@@ -421,6 +526,20 @@ void FSRFG_Vk::ReleaseSwapchainContext()
+@@ -421,6 +530,20 @@ void FSRFG_Vk::ReleaseSwapchainContext()
  {
      OwnedLockGuard lock(Mutex, 1);
  
@@ -170,7 +198,7 @@ index d1e49c0f..15085070 100644
      DestroyFGContext();
  
      if (_swapChainContext != nullptr)
-@@ -573,6 +692,9 @@ void FSRFG_Vk::CreateContext()
+@@ -573,6 +696,9 @@ void FSRFG_Vk::CreateContext()
          override.versionId = state.ffxFGVersionIds[index];
          _version.parse_version(state.ffxFGVersionNames[index]);
  
@@ -180,7 +208,7 @@ index d1e49c0f..15085070 100644
          override.header.pNext = createFg.header.pNext;
          createFg.header.pNext = &override.header;
      }
-@@ -591,7 +713,8 @@ void FSRFG_Vk::CreateContext()
+@@ -591,7 +717,8 @@ void FSRFG_Vk::CreateContext()
          result = _ffx->CreateContext(&_fgContext, &createFg.header, nullptr);
      }
  
@@ -190,7 +218,7 @@ index d1e49c0f..15085070 100644
  
      _contextFlags = flags;
      _isActive = result == FFX_API_RETURN_OK;
-@@ -658,8 +781,16 @@ void FSRFG_Vk::QueryVersions()
+@@ -658,8 +785,16 @@ void FSRFG_Vk::QueryVersions()
  
      void* deviceContext = _device != VK_NULL_HANDLE ? &backendDesc.vkDevice : nullptr;
  
@@ -209,7 +237,7 @@ index d1e49c0f..15085070 100644
  
      auto config = Config::Instance();
  
-@@ -718,6 +849,7 @@ void FSRFG_Vk::Activate()
+@@ -718,6 +853,7 @@ void FSRFG_Vk::Activate()
      {
          _isActive = true;
          _lastDispatchedFrame = 0;
@@ -217,7 +245,7 @@ index d1e49c0f..15085070 100644
      }
  }
  
-@@ -795,13 +927,155 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +931,156 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
  
@@ -253,9 +281,10 @@ index d1e49c0f..15085070 100644
 +        return;
 +    }
 +
-+    // The provenance of a borrowed Streamline tag does not include image usage. Only read our own known copies.
-+    const bool copied = _hudlessInCopy[config.frameID % BUFFER_COUNT] || OwnCopy(hudless, config.frameID % BUFFER_COUNT);
-+    if (!copied)
++    // A borrowed Streamline image is readable only if the producer explicitly declares transfer-source usage.
++    const bool canReadHudless = (hudless.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 ||
++        _hudlessInCopy[config.frameID % BUFFER_COUNT] || OwnCopy(hudless, config.frameID % BUFFER_COUNT);
++    if (!canReadHudless)
 +    {
 +        constexpr std::string_view reason = "HUD-less tag is borrowed without known transfer usage";
 +        if (_amdLastWaitingReason != reason)
@@ -374,7 +403,7 @@ index d1e49c0f..15085070 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1159,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -885,7 +1164,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      _hudlessInCopy[fIndex] = false;
  
@@ -384,7 +413,7 @@ index d1e49c0f..15085070 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1196,26 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1201,26 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
  
@@ -411,7 +440,7 @@ index d1e49c0f..15085070 100644
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1226,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1231,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -427,7 +456,7 @@ index d1e49c0f..15085070 100644
  
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1282,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1287,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
  
@@ -442,7 +471,7 @@ index d1e49c0f..15085070 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
  
-@@ -1001,10 +1312,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1317,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -461,7 +490,7 @@ index d1e49c0f..15085070 100644
      UiUnblendSubmitted(fIndex, unblended);
  
      return _preparedSemaphore[fIndex];
-@@ -1042,6 +1361,8 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1042,6 +1366,8 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
  
      DispatchHudShaders(params);
  
@@ -534,6 +563,18 @@ index ea9208cc..14e4fcdf 100644
      }
  
      if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
+diff --git a/OptiScaler/inputs/FG/Streamline_Inputs.cpp b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
+index d296e1c2..6c82b25e 100644
+--- a/OptiScaler/inputs/FG/Streamline_Inputs.cpp
++++ b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
+@@ -438,6 +438,7 @@ bool Sl_Inputs::reportResource(const sl::ResourceTag& tag, void* cmdBuffer, uint
+         res.view = (VkImageView) tag.resource->view;
+         res.format = (VkFormat) tag.resource->nativeFormat;
+         res.layout = (VkImageLayout) tag.resource->state;
++        res.usage = static_cast<VkImageUsageFlags>(tag.resource->usage);
+         res.imageWidth = tag.resource->width;
+         res.imageHeight = tag.resource->height;
+         res.width = (uint32_t) width;
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
 index 2580e900..290c85bc 100644
 --- a/OptiScaler/menu/menu_common.cpp
