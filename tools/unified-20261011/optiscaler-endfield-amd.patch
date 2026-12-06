@@ -507,6 +507,62 @@ index ea9208cc..14e4fcdf 100644
      }
  
      if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
+diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
+index 2580e900..98244755 100644
+--- a/OptiScaler/menu/menu_common.cpp
++++ b/OptiScaler/menu/menu_common.cpp
+@@ -18,6 +18,7 @@
+ #include <proxies/Streamline_Proxy.h>
+ 
+ #include <framegen/nvngx/Nvngx_FG.h>
++#include <framegen/ffx/endfield-amd-bridge.h>
+ #include <upscalers/nvngx/Nvngx_RR.h>
+ #include <framegen/reprojection/Reprojection_Dx12.h>
+ #include <framegen/flipmeter/FlipMeterFG_Dx12.h>
+@@ -5498,6 +5499,43 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
+         {
+             ScopedCard card { "FSR FG Settings" };
+ 
++            if (state.currentVkFG != nullptr)
++            {
++                const auto module = GetModuleHandleW(ENDFIELD_AMD_BRIDGE_MODULE);
++                const auto query = module == nullptr ? nullptr :
++                    reinterpret_cast<PFN_EndfieldAmdBridgeGetApi>(GetProcAddress(module, ENDFIELD_AMD_BRIDGE_EXPORT));
++                const auto* api = query == nullptr ? nullptr :
++                    query(ENDFIELD_AMD_BRIDGE_ABI, sizeof(EndfieldAmdBridgeApi));
++                if (api != nullptr && api->getSettings && api->setSettings && api->getStatus &&
++                    ImGui::CollapsingHeader("Endfield Neural Rendering"))
++                {
++                    EndfieldAmdSettings settings {};
++                    api->getSettings(&settings);
++                    char status[512] {};
++                    api->getStatus(status, sizeof(status));
++                    ImGui::TextUnformatted(status);
++                    bool enabled = settings.enabled != 0;
++                    bool compare = settings.compareOriginal != 0;
++                    bool character = settings.characterMask != 0;
++                    int resolution = settings.modelPercent == 100 ? 1 : 0;
++                    bool changed = ImGui::Checkbox("Enable neural rendering", &enabled);
++                    changed |= ImGui::Checkbox("Compare with original", &compare);
++                    changed |= ImGui::Combo("NR resolution", &resolution, "Performance (50%)\0Full (100%)\0");
++                    changed |= ImGui::SliderFloat("Intensity", &settings.intensity, 0.0f, 2.0f, "%.2f");
++                    changed |= ImGui::SliderFloat("Local tone", &settings.localTone, 0.0f, 2.0f, "%.2f");
++                    changed |= ImGui::SliderFloat("Local structure", &settings.localStructure, 0.0f, 2.0f, "%.2f");
++                    changed |= ImGui::Checkbox("Character protection", &character);
++                    if (changed)
++                    {
++                        settings.enabled = enabled;
++                        settings.compareOriginal = compare;
++                        settings.characterMask = character;
++                        settings.modelPercent = resolution == 1 ? 100 : 50;
++                        api->setSettings(&settings);
++                    }
++                }
++            }
++
+             // The output resets an index from a game with more FFX versions
+             if (_ffxFGIndex < 0 || _ffxFGIndex >= (int) state.ffxFGVersionNames.size())
+                 _ffxFGIndex = config->FfxFGIndex.value_or_default();
 diff --git a/OptiScaler/spoofing/Vulkan_Spoofing.cpp b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
 index b8caf9f4..5d105f79 100644
 --- a/OptiScaler/spoofing/Vulkan_Spoofing.cpp

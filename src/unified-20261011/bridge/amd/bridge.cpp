@@ -38,9 +38,9 @@ void check(VkResult result) {
         throw std::runtime_error("Vulkan result " + std::to_string(result));
 }
 
-std::filesystem::path root() {
+std::filesystem::path moduleDirectory(HMODULE handle) {
     wchar_t filename[32768];
-    const auto size = GetModuleFileNameW(module,filename,static_cast<DWORD>(std::size(filename)));
+    const auto size = GetModuleFileNameW(handle,filename,static_cast<DWORD>(std::size(filename)));
     if (!size || size == std::size(filename)) throw std::runtime_error("Cannot locate AMD Bridge");
     return std::filesystem::path(std::wstring_view(filename,size)).parent_path();
 }
@@ -116,10 +116,12 @@ struct Bridge {
 
     void build(const EndfieldAmdFrame& frame, uint32_t percent) {
         const auto device = host.device;
-        const auto folder = root();
+        const auto pluginFolder = moduleDirectory(module);
+        const auto localData = pluginFolder/"dlssnr-amd"/"CC_SILVER_AARDWOLD.bin";
+        const auto folder = std::filesystem::is_regular_file(localData) ? pluginFolder : moduleDirectory(nullptr);
         if (!std::filesystem::is_regular_file(folder/"dlssnr-amd"/"CC_SILVER_AARDWOLD.bin"))
             throw std::runtime_error("Missing CC_SILVER_AARDWOLD.bin");
-        const auto shaderPath = folder/"endfield-amd-composite.spv";
+        const auto shaderPath = pluginFolder/"endfield-amd-composite.spv";
         std::ifstream shader(shaderPath,std::ios::binary|std::ios::ate);
         if (!shader || shader.tellg() <= 0 || shader.tellg()%4 != 0)
             throw std::runtime_error("Missing or invalid endfield-amd-composite.spv");

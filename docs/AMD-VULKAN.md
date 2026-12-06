@@ -7,6 +7,7 @@ Target: RX 9060 XT (gfx1200), SDR, native Vulkan FSR 4.1.2 and FSR-FG 4.0.2 at 2
 - OptiScaler base: `f20aa6b9a068a9f6f90598baa02cd251297446b4`. Initialize its submodules, apply `tools/unified-20261011/optiscaler-endfield-amd.patch` with `git apply`, then build Release x64 with MSVC v143 and a Windows SDK. The patch contains the GPL-covered OptiScaler changes and a copy of the MIT bridge ABI header.
 - MochiNR base: `c538883e79d0b13601f7ddd0d5e6e231bb619aa9` (`v0.1.0-hotfix`). Run `tools/unified-20261011/build-amd.ps1` with the OptiScaler checkout, the MochiNR checkout, LLVM-MinGW clang++, glslang and a build output directory. It builds only the three MochiNR core units needed by the AMD Bridge and uses the pinned RDNA4 package's host–shader compiler settings.
 - To run the standalone smoke test, place the matching MochiNR hotfix `dlssnr-amd/shaders` directory and your local `dlssnr-amd/CC_SILVER_AARDWOLD.bin` under the output directory. Use actual directories inside the build output because MochiNR checks canonical shader paths. Run `endfield-amd-smoke.exe` from the output directory. It runs real inference at two sizes, reads back the result and checks that a simulated HUD pixel stays intact.
+- The OptiScaler overlay exposes the same live controls under **Frame Gen → FSR FG Settings → Endfield Neural Rendering**. The ReShade panel remains available for setups already using ReShade. For a game install, the Bridge first checks for model data beside the ASI and then next to the game executable.
 
 ## FSR-FG handoff
 
