@@ -1,0 +1,30 @@
+name: Vulkan FG enumeration comparison
+on:
+  push:
+    branches: [vk-fg-query-comparison]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Fetch pinned OptiScaler and apply the comparison patch
+        shell: pwsh
+        run: |
+          git init OptiScaler
+          git -C OptiScaler fetch --depth 1 https://github.com/optiscaler/OptiScaler.git f20aa6b9a068a9f6f90598baa02cd251297446b4
+          git -C OptiScaler checkout --detach FETCH_HEAD
+          git -C OptiScaler submodule update --init --depth 1 --jobs 5
+          $patch = (Resolve-Path 'tools/unified-20261011/optiscaler-vk-fg-query-comparison.patch').Path
+          git -C OptiScaler apply --check $patch
+          git -C OptiScaler apply $patch
+      - name: Build OptiScaler
+        working-directory: OptiScaler
+        run: msbuild OptiScaler.sln /m /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optiscaler-vk-fg-query-comparison
+          if-no-files-found: error
+          path: OptiScaler/x64/Release/a/OptiScaler.dll

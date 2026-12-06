@@ -1,0 +1,22 @@
+diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
+--- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
++++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
+@@ -659,8 +659,16 @@ void FSRFG_Vk::QueryVersions()
+     backendDesc.vkDeviceProcAddr = &VulkanHooks::GetDeviceProcAddr;
+ 
+     void* deviceContext = _device != VK_NULL_HANDLE ? &backendDesc.vkDevice : nullptr;
+ 
+-    FfxApiProxy::VULKAN_QueryFgVersions(deviceContext, state.ffxFGVersionIds, state.ffxFGVersionNames,
+-                                        _custom != nullptr ? &_custom->module : nullptr);
++    {
++        // As with the Vulkan upscaler, AMD's SDK needs the real GPU for version discovery.
++        ScopedSkipSpoofingThread skipSpoofing {};
++        FfxApiProxy::VULKAN_QueryFgVersions(deviceContext, state.ffxFGVersionIds, state.ffxFGVersionNames,
++                                            _custom != nullptr ? &_custom->module : nullptr);
++    }
++
++    for (const auto* name : state.ffxFGVersionNames)
++        LOG_INFO("Vulkan FG version available (native GPU, device present={}): {}", deviceContext != nullptr,
++                 name != nullptr ? name : "(unnamed)");
+ 
+     auto config = Config::Instance();
