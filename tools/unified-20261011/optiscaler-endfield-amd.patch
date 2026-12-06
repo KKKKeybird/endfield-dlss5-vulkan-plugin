@@ -1,5 +1,5 @@
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..4816e219 100644
+index d1e49c0f..3d5bc44c 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,87 @@
@@ -90,13 +90,14 @@ index d1e49c0f..4816e219 100644
  static void fgLogCallback(uint32_t type, const wchar_t* message)
  {
      auto message_str = wstring_to_string(std::wstring(message));
-@@ -268,6 +344,22 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -268,6 +344,23 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      LOG_INFO("Using {} FG swapchain from {}", UsesDriver() ? "driver" : "SDK",
               Util::ModulePath(_ffxSwapchain->dll).filename().string());
  
 +    constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 +    _amdTransferImages = false;
-+    if (UsesDriver() && _amdHost.instance != VK_NULL_HANDLE && AmdBridgeRequested() &&
++    if (_custom == nullptr && _ffxSwapchain->vkBackendV2 && _amdHost.instance != VK_NULL_HANDLE &&
++        AmdBridgeRequested() &&
 +        createInfo.imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
 +        (createInfo.imageFormat == VK_FORMAT_R8G8B8A8_UNORM || createInfo.imageFormat == VK_FORMAT_R8G8B8A8_SRGB ||
 +         createInfo.imageFormat == VK_FORMAT_B8G8R8A8_UNORM || createInfo.imageFormat == VK_FORMAT_B8G8R8A8_SRGB))
@@ -113,7 +114,7 @@ index d1e49c0f..4816e219 100644
      ffxCreateContextDescFrameGenerationSwapChainVersionVKV2 swapchainVersion {};
      swapchainVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VERSION_VK_V2;
      swapchainVersion.version = FFX_FGSWAPCHAIN_VERSION_VK_V2;
-@@ -306,6 +398,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -306,6 +399,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      }
  
      auto result = _ffxSwapchain->CreateContext(&_swapChainContext, &desc.header, nullptr);
@@ -129,7 +130,7 @@ index d1e49c0f..4816e219 100644
      LOG_INFO("Swapchain context creation result: {}", FfxApiProxy::ReturnCodeToString(result));
  
      if (result != FFX_API_RETURN_OK)
-@@ -323,6 +424,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -323,6 +425,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      _swapchainAllocator = pAllocator;
      _swapchainFormat = pCreateInfo->imageFormat;
      _swapchainExtent = pCreateInfo->imageExtent;
@@ -137,7 +138,7 @@ index d1e49c0f..4816e219 100644
      *pSwapchain = _swapchain;
  
      return true;
-@@ -384,7 +486,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
+@@ -384,7 +487,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
          else
          {
              _fgFramePresentId++;
@@ -146,7 +147,7 @@ index d1e49c0f..4816e219 100644
          }
      }
  
-@@ -421,6 +523,20 @@ void FSRFG_Vk::ReleaseSwapchainContext()
+@@ -421,6 +524,20 @@ void FSRFG_Vk::ReleaseSwapchainContext()
  {
      OwnedLockGuard lock(Mutex, 1);
  
@@ -167,7 +168,46 @@ index d1e49c0f..4816e219 100644
      DestroyFGContext();
  
      if (_swapChainContext != nullptr)
-@@ -718,6 +834,7 @@ void FSRFG_Vk::Activate()
+@@ -573,6 +690,9 @@ void FSRFG_Vk::CreateContext()
+         override.versionId = state.ffxFGVersionIds[index];
+         _version.parse_version(state.ffxFGVersionNames[index]);
+ 
++        if (_custom == nullptr && _ffx->vkBackendV2 && _version == feature_version(4, 0, 2))
++            backendDesc.header.pNext = &fgVersion.header;
++
+         override.header.pNext = createFg.header.pNext;
+         createFg.header.pNext = &override.header;
+     }
+@@ -591,7 +711,8 @@ void FSRFG_Vk::CreateContext()
+         result = _ffx->CreateContext(&_fgContext, &createFg.header, nullptr);
+     }
+ 
+-    LOG_INFO("FG context creation result: {}", FfxApiProxy::ReturnCodeToString(result));
++    LOG_INFO("FG {}.{}.{} context creation result: {}", _version.major, _version.minor, _version.patch,
++             FfxApiProxy::ReturnCodeToString(result));
+ 
+     _contextFlags = flags;
+     _isActive = result == FFX_API_RETURN_OK;
+@@ -658,8 +779,16 @@ void FSRFG_Vk::QueryVersions()
+ 
+     void* deviceContext = _device != VK_NULL_HANDLE ? &backendDesc.vkDevice : nullptr;
+ 
+-    FfxApiProxy::VULKAN_QueryFgVersions(deviceContext, state.ffxFGVersionIds, state.ffxFGVersionNames,
+-                                        _custom != nullptr ? &_custom->module : nullptr);
++    {
++        // The SDK filters out ML FG if it sees the game's spoofed adapter identity.
++        ScopedSkipSpoofingThread skipSpoofing {};
++        FfxApiProxy::VULKAN_QueryFgVersions(deviceContext, state.ffxFGVersionIds, state.ffxFGVersionNames,
++                                            _custom != nullptr ? &_custom->module : nullptr);
++    }
++
++    for (const auto* name : state.ffxFGVersionNames)
++        LOG_INFO("Vulkan FG version available (native GPU, device present={}): {}", deviceContext != nullptr,
++                 name != nullptr ? name : "(unnamed)");
+ 
+     auto config = Config::Instance();
+ 
+@@ -718,6 +847,7 @@ void FSRFG_Vk::Activate()
      {
          _isActive = true;
          _lastDispatchedFrame = 0;
@@ -175,7 +215,7 @@ index d1e49c0f..4816e219 100644
      }
  }
  
-@@ -795,13 +912,144 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +925,144 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
  
@@ -201,7 +241,7 @@ index d1e49c0f..4816e219 100644
 +void FSRFG_Vk::RecordAmdBridge(VkCommandBuffer cmd, const VkPresentInfoKHR* present, const VkFGResource& hudless,
 +                              ffxConfigureDescFrameGeneration& config, bool reset)
 +{
-+    if (!_amdTransferImages || !UsesDriver() || _version != feature_version(4, 0, 2) ||
++    if (!_amdTransferImages || _custom != nullptr || !_ffx->vkBackendV2 || _version != feature_version(4, 0, 2) ||
 +        State::Instance().activeFgInput != FGInput::DLSSG || IsHdr() || present->swapchainCount != 1 ||
 +        present->pSwapchains == nullptr || present->pSwapchains[0] != _swapchain || present->pImageIndices == nullptr ||
 +        hudless.format != _swapchainFormat || hudless.imageWidth != _swapchainExtent.width ||
@@ -321,7 +361,7 @@ index d1e49c0f..4816e219 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1133,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -885,7 +1146,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      _hudlessInCopy[fIndex] = false;
  
@@ -331,7 +371,7 @@ index d1e49c0f..4816e219 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1170,13 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1183,13 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
  
@@ -345,7 +385,7 @@ index d1e49c0f..4816e219 100644
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1187,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1200,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -361,7 +401,7 @@ index d1e49c0f..4816e219 100644
  
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1243,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1256,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
  
@@ -376,7 +416,7 @@ index d1e49c0f..4816e219 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
  
-@@ -1001,10 +1273,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1286,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -395,7 +435,7 @@ index d1e49c0f..4816e219 100644
      UiUnblendSubmitted(fIndex, unblended);
  
      return _preparedSemaphore[fIndex];
-@@ -1042,6 +1322,8 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1042,6 +1335,8 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
  
      DispatchHudShaders(params);
  
