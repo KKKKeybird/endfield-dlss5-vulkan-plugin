@@ -23,7 +23,7 @@ index 3d53f80b..e32d056f 100644
      uint32_t imageHeight = 0;
      uint32_t width = 0; // Used area
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..6fc8670b 100644
+index d1e49c0f..af3641cf 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,104 @@
@@ -260,7 +260,7 @@ index d1e49c0f..6fc8670b 100644
      }
  }
  
-@@ -795,13 +946,156 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +946,175 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
  
@@ -284,7 +284,7 @@ index d1e49c0f..6fc8670b 100644
 +}
 +
 +void FSRFG_Vk::RecordAmdBridge(VkCommandBuffer cmd, const VkPresentInfoKHR* present, const VkFGResource& hudless,
-+                              ffxConfigureDescFrameGeneration& config, bool reset)
++                              const VkFGResource& motion, ffxConfigureDescFrameGeneration& config, bool reset)
 +{
 +    if (!_amdTransferImages || _custom != nullptr || !_ffx->vkBackendV2 || _version != feature_version(4, 0, 2) ||
 +        State::Instance().activeFgInput != FGInput::DLSSG || IsHdr() || present->swapchainCount != 1 ||
@@ -385,6 +385,25 @@ index d1e49c0f..6fc8670b 100644
 +    if (rect.width == 0 && rect.height == 0)
 +        frame.region = { {}, _swapchainExtent };
 +    frame.reset = _amdReset || reset;
++    const auto slot = config.frameID % BUFFER_COUNT;
++    // Currently only use full, unjittered guides. The RenoDX stage can copy them from the tagged image.
++    if (!IsJitteredMVs() && !_constants.flags[FG_Flags::Async] &&
++        frame.region.offset.x == 0 && frame.region.offset.y == 0 &&
++        frame.region.extent.width == frame.extent.width && frame.region.extent.height == frame.extent.height &&
++        motion.image != VK_NULL_HANDLE && motion.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
++        motion.width != 0 && motion.height != 0 && motion.width == motion.imageWidth &&
++        motion.height == motion.imageHeight && (motion.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
++        std::isfinite(_mvScaleX[slot]) && std::isfinite(_mvScaleY[slot]) &&
++        _mvScaleX[slot] != 0.0f && _mvScaleY[slot] != 0.0f)
++    {
++        frame.motion = motion.image;
++        frame.motionLayout = motion.layout;
++        frame.motionFormat = motion.format;
++        frame.motionExtent = { motion.width, motion.height };
++        frame.motionUsage = motion.usage;
++        frame.motionScaleX = _mvScaleX[slot] / motion.width;
++        frame.motionScaleY = _mvScaleY[slot] / motion.height;
++    }
 +
 +    EndfieldAmdOutput output {};
 +    {
@@ -418,7 +437,7 @@ index d1e49c0f..6fc8670b 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1179,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -885,7 +1198,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      _hudlessInCopy[fIndex] = false;
  
@@ -428,7 +447,7 @@ index d1e49c0f..6fc8670b 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1216,26 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1235,26 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
  
@@ -449,13 +468,13 @@ index d1e49c0f..6fc8670b 100644
 +    if (onGameQueue && hudless && originalHudless.resource != nullptr &&
 +        (willDispatchFrame == _frameCount || willDispatchFrame == _presentFrame))
 +    {
-+        RecordAmdBridge(cmdBuffer, pPresentInfo, *hudless, fgConfig, _reset[fIndex] != 0);
++        RecordAmdBridge(cmdBuffer, pPresentInfo, *hudless, *velocity, fgConfig, _reset[fIndex] != 0);
 +    }
 +
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1246,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1265,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -471,7 +490,7 @@ index d1e49c0f..6fc8670b 100644
  
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1302,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1321,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
  
@@ -486,7 +505,7 @@ index d1e49c0f..6fc8670b 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
  
-@@ -1001,10 +1332,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1351,18 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -505,7 +524,7 @@ index d1e49c0f..6fc8670b 100644
      UiUnblendSubmitted(fIndex, unblended);
  
      return _preparedSemaphore[fIndex];
-@@ -1042,6 +1381,8 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1042,6 +1400,8 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
  
      DispatchHudShaders(params);
  
@@ -515,7 +534,7 @@ index d1e49c0f..6fc8670b 100644
  }
  
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.h b/OptiScaler/framegen/ffx/FSRFG_Vk.h
-index 209c299c..179b2086 100644
+index 209c299c..35840b99 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.h
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.h
 @@ -4,6 +4,7 @@
@@ -542,7 +561,7 @@ index 209c299c..179b2086 100644
 +
 +    bool WaitForAmdBridge();
 +    void RecordAmdBridge(VkCommandBuffer cmd, const VkPresentInfoKHR* present, const VkFGResource& hudless,
-+                         ffxConfigureDescFrameGeneration& config, bool reset);
++                         const VkFGResource& motion, ffxConfigureDescFrameGeneration& config, bool reset);
  
      void CreateContext();
      void QueryVersions();
@@ -726,17 +745,17 @@ index b8caf9f4..5d105f79 100644
              addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
-index 00000000..6473ed3b
+index 00000000..201188d4
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,91 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
 +#include <stdint.h>
 +#include <vulkan/vulkan.h>
 +
-+#define ENDFIELD_AMD_BRIDGE_ABI 1u
++#define ENDFIELD_AMD_BRIDGE_ABI 2u
 +#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 +#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 +
@@ -774,6 +793,14 @@ index 00000000..6473ed3b
 +    VkExtent2D extent;
 +    VkRect2D region;
 +    VkBool32 reset;
++    VkImage motion;
++    VkImageLayout motionLayout;
++    VkFormat motionFormat;
++    VkExtent2D motionExtent;
++    VkImageUsageFlags motionUsage;
++    // Convert the stored backward vectors to normalized screen units.
++    float motionScaleX;
++    float motionScaleY;
 +} EndfieldAmdFrame;
 +
 +typedef struct EndfieldAmdOutput {

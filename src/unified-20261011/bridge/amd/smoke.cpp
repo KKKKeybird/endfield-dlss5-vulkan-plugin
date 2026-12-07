@@ -41,6 +41,9 @@ int main(int argc,char** argv) {
             const auto fmt = VK_FORMAT_R8G8B8A8_UNORM;
             auto real = vk.image(width,height,fmt,false);
             auto hudless = vk.image(width,height,fmt,false);
+            auto motion = vk.image(width,height,VK_FORMAT_R32G32_SFLOAT,true);
+            const std::vector<float> zeroMotion(size_t(width)*height*2);
+            vk.upload(motion,zeroMotion.data(),zeroMotion.size()*sizeof(float));
             std::vector<uint8_t> clean(size_t(width)*height*4);
             for (uint32_t i=0; i<width*height; ++i) {
                 clean[i*4] = static_cast<uint8_t>(32+i%width*128/width);
@@ -68,6 +71,10 @@ int main(int argc,char** argv) {
                     frame.hudlessColor = hudless.handle; frame.hudlessLayout = hudless.layout;
                     frame.format = fmt; frame.extent = extent;
                     frame.region = {{0,0},{width,height-4}};
+                    frame.motion = motion.handle; frame.motionLayout = motion.layout;
+                    frame.motionFormat = motion.format; frame.motionExtent = extent;
+                    frame.motionUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                    frame.motionScaleX = frame.motionScaleY = 1.0f;
                     recorded = api->record(bridge,&frame,&output);
                 });
                 char status[1024]{};
@@ -84,6 +91,7 @@ int main(int argc,char** argv) {
                     throw std::runtime_error("NR output or HUD mask mismatch");
             }
             api->destroy(bridge);
+            vk.destroy(motion);
             vk.destroy(hudless);
             vk.destroy(real);
             bridge = &extent != &extents.back() ? api->create(&host) : nullptr;

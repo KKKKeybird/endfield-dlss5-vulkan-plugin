@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 1u
+#define ENDFIELD_AMD_BRIDGE_ABI 2u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 
@@ -42,6 +42,14 @@ typedef struct EndfieldAmdFrame {
     VkExtent2D extent;
     VkRect2D region;
     VkBool32 reset;
+    VkImage motion;
+    VkImageLayout motionLayout;
+    VkFormat motionFormat;
+    VkExtent2D motionExtent;
+    VkImageUsageFlags motionUsage;
+    // Convert the stored backward vectors to normalized screen units.
+    float motionScaleX;
+    float motionScaleY;
 } EndfieldAmdFrame;
 
 typedef struct EndfieldAmdOutput {

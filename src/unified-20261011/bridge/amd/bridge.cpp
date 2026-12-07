@@ -353,11 +353,19 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         look.local_structure = s.localStructure;
         look.skin_structure = 0;
         look.auto_mask = s.characterMask != 0;
+        look.detail_stability = 0; // Yukikaze Auto, with the original 0.15 whole-edit blend in the RenoDX stage.
         b.stage->set(look);
         nr::renodx::StageFrame stageFrame{};
         stageFrame.colour = {clean,frame->format,b.extent.width,b.extent.height,frame->hudlessLayout,frame->hudlessLayout};
         stageFrame.output = {enhanced,frame->format,b.extent.width,b.extent.height};
         stageFrame.fast_motion_available = false;
+        if (frame->motion) {
+            stageFrame.motion = {frame->motion,frame->motionFormat,frame->motionExtent.width,frame->motionExtent.height,
+                                 frame->motionLayout,frame->motionLayout};
+            stageFrame.motion.usage = frame->motionUsage;
+            stageFrame.motion_scale_x = frame->motionScaleX;
+            stageFrame.motion_scale_y = frame->motionScaleY;
+        }
         stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1;
         stageFrame.style_grade = b.runtime->style_grade_active();
         stageFrame.style_grade_accel = b.runtime->style_grade_accelerated();
