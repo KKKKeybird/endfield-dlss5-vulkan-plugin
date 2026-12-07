@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
 #include <vector>
 
 int main(int argc,char** argv) {
@@ -28,8 +29,10 @@ int main(int argc,char** argv) {
         if (!bridge) throw std::runtime_error("create returned null");
         EndfieldAmdSettings settings{};
         api->getSettings(&settings);
-        if (settings.enabled) throw std::runtime_error("NR must default to off");
+        if (!std::filesystem::exists("endfield-amd-nr.ini") && settings.enabled)
+            throw std::runtime_error("NR must default to off");
         settings.enabled = 1;
+        settings.compareOriginal = 0;
         api->setSettings(&settings);
         const uint32_t displayWidth = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[1])) : 128;
         const uint32_t displayHeight = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 128;

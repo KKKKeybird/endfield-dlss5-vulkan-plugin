@@ -5,10 +5,13 @@
 #include <windows.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <locale>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -19,7 +22,11 @@ constexpr uint32_t kCinematic = 2;
 constexpr VkImageUsageFlags kTransfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 constexpr VkImageSubresourceRange kRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 std::mutex settingsMutex;
-EndfieldAmdSettings settings{0,0,50,2.f,1.5f,2.f,1};
+constexpr EndfieldAmdSettings defaults{0,0,50,2.f,1.5f,2.f,1};
+EndfieldAmdSettings settings = defaults;
+constexpr wchar_t kConfigSection[] = L"RenoDX.DLSS5";
+bool settingsLoaded = false;
+bool settingsSaveFailed = false;
 std::string status = "Waiting for OptiScaler Vulkan FSR-FG";
 HMODULE module;
 
@@ -43,6 +50,78 @@ std::filesystem::path moduleDirectory(HMODULE handle) {
     const auto size = GetModuleFileNameW(handle,filename,static_cast<DWORD>(std::size(filename)));
     if (!size || size == std::size(filename)) throw std::runtime_error("Cannot locate AMD Bridge");
     return std::filesystem::path(std::wstring_view(filename,size)).parent_path();
+}
+
+std::filesystem::path settingsPath() {
+    return moduleDirectory(module) / "endfield-amd-nr.ini";
+}
+
+float readSetting(const std::filesystem::path& path, const wchar_t* key, float fallback) {
+    wchar_t value[64]{};
+    const auto size = GetPrivateProfileStringW(kConfigSection, key, L"", value,
+                                               static_cast<DWORD>(std::size(value)), path.c_str());
+    if (!size || size >= std::size(value) - 1) return fallback;
+    char ascii[64];
+    for (DWORD i = 0; i < size; ++i) {
+        if (value[i] > 127) return fallback;
+        ascii[i] = static_cast<char>(value[i]);
+    }
+    float number{};
+    const auto result = std::from_chars(ascii, ascii + size, number);
+    return result.ec == std::errc{} && result.ptr == ascii + size && std::isfinite(number)
+        ? number : fallback;
+}
+
+uint32_t resolutionPreset(float percent) {
+    constexpr std::array<uint32_t, 4> tiers{50, 58, 67, 100};
+    return *std::min_element(tiers.begin(), tiers.end(), [percent](uint32_t a, uint32_t b) {
+        return std::abs(percent - a) < std::abs(percent - b);
+    });
+}
+
+float limitLook(float value, float fallback) {
+    return std::isfinite(value) ? std::clamp(value, 0.f, 2.f) : fallback;
+}
+
+void loadSettings() {
+    if (settingsLoaded) return;
+    settingsLoaded = true;
+    try {
+        const auto path = settingsPath();
+        settings.enabled = readSetting(path, L"NeuralUplift", defaults.enabled) == 1.f;
+        settings.modelPercent = resolutionPreset(100.f * readSetting(path, L"NRResolutionScale", 0.5f));
+        settings.intensity = limitLook(readSetting(path, L"NRIntensity", defaults.intensity), defaults.intensity);
+        settings.localTone = limitLook(readSetting(path, L"NRLocalTone", defaults.localTone), defaults.localTone);
+        settings.localStructure = limitLook(readSetting(path, L"NRLocalStructure", defaults.localStructure),
+                                            defaults.localStructure);
+        settings.characterMask = readSetting(path, L"NRAutoMask", defaults.characterMask) != 0.f;
+    } catch (...) {
+        settings = defaults;
+    }
+}
+
+bool saveSettings() noexcept {
+    try {
+        const auto path = settingsPath();
+        auto temp = path;
+        temp += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+        file.imbue(std::locale::classic());
+        file.precision(std::numeric_limits<float>::max_digits10);
+        file << "[RenoDX.DLSS5]\r\n"
+             << "NeuralUplift=" << settings.enabled << "\r\n"
+             << "NRResolutionScale=" << settings.modelPercent / 100.0 << "\r\n"
+             << "NRIntensity=" << settings.intensity << "\r\n"
+             << "NRLocalTone=" << settings.localTone << "\r\n"
+             << "NRLocalStructure=" << settings.localStructure << "\r\n"
+             << "NRAutoMask=" << settings.characterMask << "\r\n";
+        file.close();
+        const bool saved = file && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (!saved) DeleteFileW(temp.c_str());
+        return saved;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::string utf8(const std::filesystem::path& path) {
@@ -277,23 +356,40 @@ void copy(VkCommandBuffer cmd,VkImage from,VkImageLayout fromLayout,VkImage to,V
 void VKAPI_CALL getSettings(EndfieldAmdSettings* value) {
     if (!value) return;
     std::lock_guard lock(settingsMutex);
+    loadSettings();
     *value = settings;
 }
 
 void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
     if (!value) return;
     std::lock_guard lock(settingsMutex);
-    settings = *value;
-    settings.modelPercent = value->modelPercent >= 75 ? 100 : 50;
-    const auto limit = [](float x,float fallback) { return std::isfinite(x) ? std::clamp(x,0.f,2.f) : fallback; };
-    settings.intensity = limit(settings.intensity,2.f);
-    settings.localTone = limit(settings.localTone,1.5f);
-    settings.localStructure = limit(settings.localStructure,2.f);
+    loadSettings();
+    const EndfieldAmdSettings next{
+        value->enabled != 0,
+        value->compareOriginal != 0,
+        resolutionPreset(static_cast<float>(value->modelPercent)),
+        limitLook(value->intensity, defaults.intensity),
+        limitLook(value->localTone, defaults.localTone),
+        limitLook(value->localStructure, defaults.localStructure),
+        value->characterMask != 0,
+    };
+    const bool changed = next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
+        next.intensity != settings.intensity || next.localTone != settings.localTone ||
+        next.localStructure != settings.localStructure || next.characterMask != settings.characterMask;
+    settings = next;
+    if (changed || settingsSaveFailed) settingsSaveFailed = !saveSettings();
 }
 
 void VKAPI_CALL getStatus(char* message,uint32_t size) {
     if (!message || !size) return;
     std::lock_guard lock(settingsMutex);
+    if (settingsSaveFailed) {
+        constexpr char warning[] = "Cannot save endfield-amd-nr.ini";
+        const size_t length = std::min(sizeof(warning) - 1, size_t(size - 1));
+        std::memcpy(message, warning, length);
+        message[length] = 0;
+        return;
+    }
     const size_t length = std::min(status.size(),size_t(size-1));
     std::memcpy(message,status.data(),length);
     message[length] = 0;

@@ -55,3 +55,4 @@ jobs:
             amd-build/endfield-amd-panel.addon64
             amd-build/endfield-amd-smoke.exe
             amd-build/mochinr-source/LICENSE
+            tools/unified-20261011/endfield-amd-nr.ini
