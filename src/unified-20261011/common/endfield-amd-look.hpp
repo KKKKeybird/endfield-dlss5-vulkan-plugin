@@ -12,6 +12,43 @@ struct LookControl {
     float maximum;
 };
 
+struct ExposureChoice {
+    uint32_t EndfieldAmdSettings::*field;
+    const wchar_t* key;
+    const char* label;
+    uint32_t initial;
+    uint32_t maximum;
+    const char* items;
+};
+
+inline constexpr ExposureChoice exposureChoices[] = {
+    {&EndfieldAmdSettings::feedMode, L"NRFeedMode", "Brightness source", 0, 2, "Auto\0Frame meter (v1)\0Game exposure (v2)\0"},
+    {&EndfieldAmdSettings::normGovernor, L"NRNormGovernor", "Exposure stabilization", 2, 2, "Off\0Slew\0Stable\0"},
+    {&EndfieldAmdSettings::normCutAware, L"NRNormCutAware", "Re-prime exposure on cuts", 1, 1, nullptr},
+    {&EndfieldAmdSettings::preprocess, L"NRPreprocess", "Enable preprocessing", 0, 1, nullptr},
+    {&EndfieldAmdSettings::prepExposure, L"NRPrepExposure", "Preprocess exposure", 0, 2, "Off\0Auto\0Fixed\0"},
+    {&EndfieldAmdSettings::prepCurve, L"NRPrepCurve", "Preprocess curve", 3, 6, "None\0Neutral\0Reinhard\0Filmic\0GT\0ACES\0AgX\0"},
+    {&EndfieldAmdSettings::prepInverse, L"NRPrepInverse", "Inverse preprocessing", 1, 1, nullptr},
+};
+
+inline constexpr LookControl exposureControls[] = {
+    {&EndfieldAmdSettings::normSlewStops, L"NRNormSlewStops", "Slew limit (stops)", 0.02f, 0.0f, 0.5f},
+    {&EndfieldAmdSettings::normAttackStops, L"NRNormAttackStops", "Brightening (stops/s)", 4.0f, 0.0f, 16.0f},
+    {&EndfieldAmdSettings::normReleaseStops, L"NRNormReleaseStops", "Darkening (stops/s)", 0.5f, 0.0f, 16.0f},
+    {&EndfieldAmdSettings::prepBias, L"NRPrepBias", "Exposure bias (EV)", 0.0f, -8.0f, 8.0f},
+    {&EndfieldAmdSettings::prepContrast, L"NRPrepContrast", "Preprocess contrast", 1.0f, 0.5f, 2.0f},
+    {&EndfieldAmdSettings::prepSaturation, L"NRPrepSaturation", "Preprocess saturation", 1.0f, 0.05f, 2.0f},
+};
+
+template<class T>
+bool exposureControlsEqual(const T& lhs, const T& rhs) {
+    for (const auto& control : exposureChoices)
+        if (lhs.*control.field != rhs.*control.field) return false;
+    for (const auto& control : exposureControls)
+        if (lhs.*control.field != rhs.*control.field) return false;
+    return true;
+}
+
 inline constexpr LookControl lookControls[] = {
     {&EndfieldAmdSettings::lookStrength, L"NRLookStrength", "Strength", 1.f, 0.f, 2.f},
     {&EndfieldAmdSettings::lookBrighten, L"NRLookBrighten", "Brighten", 1.f, 0.f, 2.f},

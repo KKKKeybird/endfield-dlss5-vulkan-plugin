@@ -28,6 +28,10 @@ constexpr EndfieldAmdSettings defaults = [] {
     EndfieldAmdSettings values{0,0,50,2.f,1.5f,2.f,1,kCinematic,0.f,1,0,0,0,1};
     for (const auto& control : endfield::lookControls)
         values.*control.field = control.initial;
+    for (const auto& control : endfield::exposureChoices)
+        values.*control.field = control.initial;
+    for (const auto& control : endfield::exposureControls)
+        values.*control.field = control.initial;
     return values;
 }();
 EndfieldAmdSettings settings = defaults;
@@ -127,6 +131,11 @@ void loadSettings() {
         for (const auto& control : endfield::lookControls)
             settings.*control.field = std::clamp(readSetting(path, control.key, control.initial),
                                                 control.minimum, control.maximum);
+        for (const auto& control : endfield::exposureChoices)
+            settings.*control.field = readChoice(path, control.key, control.initial, control.maximum);
+        for (const auto& control : endfield::exposureControls)
+            settings.*control.field = std::clamp(readSetting(path, control.key, control.initial),
+                                                control.minimum, control.maximum);
     } catch (...) {
         settings = defaults;
     }
@@ -155,10 +164,15 @@ bool saveSettings() noexcept {
              << "NRUpscaledPasses=" << settings.upscaledPasses << "\r\n"
              << "NRPresentPasses=" << settings.presentPasses << "\r\n"
              << "NRLookMode=" << settings.adjustLook << "\r\n";
-        for (const auto& control : endfield::lookControls) {
-            const std::wstring_view key(control.key);
-            file << std::string(key.begin(), key.end()) << '=' << settings.*control.field << "\r\n";
-        }
+        const auto writeControls = [&](const auto& controls) {
+            for (const auto& control : controls) {
+                const std::wstring_view key(control.key);
+                file << std::string(key.begin(), key.end()) << '=' << settings.*control.field << "\r\n";
+            }
+        };
+        writeControls(endfield::lookControls);
+        writeControls(endfield::exposureChoices);
+        writeControls(endfield::exposureControls);
         file.close();
         const bool saved = file && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
         if (!saved) DeleteFileW(temp.c_str());
@@ -465,10 +479,19 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
                                                    : control.initial;
         adjusted |= next.*control.field != settings.*control.field;
     }
+    for (const auto& control : endfield::exposureChoices) {
+        const auto input = value->*control.field;
+        next.*control.field = input <= control.maximum ? input : control.initial;
+    }
+    for (const auto& control : endfield::exposureControls) {
+        const float input = value->*control.field;
+        next.*control.field = std::isfinite(input) ? std::clamp(input, control.minimum, control.maximum)
+                                                   : control.initial;
+    }
     const bool changed = next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
         next.renderPasses != settings.renderPasses || next.upscaledPasses != settings.upscaledPasses ||
         next.presentPasses != settings.presentPasses ||
-        adjusted || !sameLook(next, settings);
+        adjusted || !sameLook(next, settings) || !endfield::exposureControlsEqual(next, settings);
     settings = next;
     if (changed || settingsSaveFailed) settingsSaveFailed = !saveSettings();
 }
@@ -607,12 +630,21 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         look.look_detail_radius = s.lookDetailRadius;
         look.look_halo = s.lookHalo;
         look.look_halo_bright = s.lookHaloBright;
+        look.feed_mode = s.feedMode;
+        look.norm_governor = s.normGovernor;
+        look.norm_cut_aware = s.normCutAware != 0;
+        look.norm_slew_stops = s.normSlewStops;
+        look.norm_attack_stops = s.normAttackStops;
+        look.norm_release_stops = s.normReleaseStops;
         b.stage->set(look);
         nr::renodx::StageFrame stageFrame{};
         stageFrame.after_upscale = frame->stage != ENDFIELD_AMD_RENDER;
         stageFrame.colour = {b.images[5].image,frame->format,region.extent.width,region.extent.height};
         stageFrame.output = {b.images[6].image,frame->format,region.extent.width,region.extent.height};
         stageFrame.fast_motion_available = false;
+        stageFrame.preprocess = {s.preprocess != 0, static_cast<int>(s.prepExposure), s.prepBias,
+                                 static_cast<int>(s.prepCurve), s.prepContrast, s.prepSaturation,
+                                 s.prepInverse != 0};
         if (!present) {
             stageFrame.pre_exposure = frame->preExposure;
             stageFrame.exposure_scale = frame->exposureScale;
@@ -635,7 +667,8 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
                                    region.extent.width != b.lastRegion.extent.width ||
                                    region.extent.height != b.lastRegion.extent.height;
         stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1 || regionChanged ||
-                           !sameLook(s, b.lastLook) || temporal != b.usedTemporal;
+                           !sameLook(s, b.lastLook) || !endfield::exposureControlsEqual(s, b.lastLook) ||
+                           temporal != b.usedTemporal;
         stageFrame.style_grade = b.runtimes.front()->style_grade_active();
         stageFrame.style_grade_accel = b.runtimes.front()->style_grade_accelerated();
         uint32_t applied = 0;

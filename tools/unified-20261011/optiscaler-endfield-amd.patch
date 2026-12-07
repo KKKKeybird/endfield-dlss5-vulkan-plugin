@@ -795,17 +795,17 @@ index 209c299c..d8ca1f4f 100644
      void DestroyFGContext() override final;
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
-index 00000000..d7f6b69c
+index 00000000..60750a7b
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,159 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
 +#include <stdint.h>
 +#include <vulkan/vulkan.h>
 +
-+#define ENDFIELD_AMD_BRIDGE_ABI 10u
++#define ENDFIELD_AMD_BRIDGE_ABI 11u
 +#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 +#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 +#define ENDFIELD_AMD_MAX_PASSES 4u
@@ -917,6 +917,19 @@ index 00000000..d7f6b69c
 +    float lookDetailRadius;
 +    float lookHalo;
 +    float lookHaloBright;
++    uint32_t feedMode;
++    uint32_t normGovernor;
++    uint32_t normCutAware;
++    uint32_t preprocess;
++    uint32_t prepExposure;
++    uint32_t prepCurve;
++    uint32_t prepInverse;
++    float normSlewStops;
++    float normAttackStops;
++    float normReleaseStops;
++    float prepBias;
++    float prepContrast;
++    float prepSaturation;
 +} EndfieldAmdSettings;
 +
 +typedef struct EndfieldAmdBridgeApi {
@@ -947,10 +960,10 @@ index 00000000..d7f6b69c
 +#endif
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-look.hpp b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
 new file mode 100644
-index 00000000..37723dc5
+index 00000000..94b00082
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,70 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include "endfield-amd-bridge.h"
@@ -964,6 +977,43 @@ index 00000000..37723dc5
 +    float minimum;
 +    float maximum;
 +};
++
++struct ExposureChoice {
++    uint32_t EndfieldAmdSettings::*field;
++    const wchar_t* key;
++    const char* label;
++    uint32_t initial;
++    uint32_t maximum;
++    const char* items;
++};
++
++inline constexpr ExposureChoice exposureChoices[] = {
++    {&EndfieldAmdSettings::feedMode, L"NRFeedMode", "Brightness source", 0, 2, "Auto\0Frame meter (v1)\0Game exposure (v2)\0"},
++    {&EndfieldAmdSettings::normGovernor, L"NRNormGovernor", "Exposure stabilization", 2, 2, "Off\0Slew\0Stable\0"},
++    {&EndfieldAmdSettings::normCutAware, L"NRNormCutAware", "Re-prime exposure on cuts", 1, 1, nullptr},
++    {&EndfieldAmdSettings::preprocess, L"NRPreprocess", "Enable preprocessing", 0, 1, nullptr},
++    {&EndfieldAmdSettings::prepExposure, L"NRPrepExposure", "Preprocess exposure", 0, 2, "Off\0Auto\0Fixed\0"},
++    {&EndfieldAmdSettings::prepCurve, L"NRPrepCurve", "Preprocess curve", 3, 6, "None\0Neutral\0Reinhard\0Filmic\0GT\0ACES\0AgX\0"},
++    {&EndfieldAmdSettings::prepInverse, L"NRPrepInverse", "Inverse preprocessing", 1, 1, nullptr},
++};
++
++inline constexpr LookControl exposureControls[] = {
++    {&EndfieldAmdSettings::normSlewStops, L"NRNormSlewStops", "Slew limit (stops)", 0.02f, 0.0f, 0.5f},
++    {&EndfieldAmdSettings::normAttackStops, L"NRNormAttackStops", "Brightening (stops/s)", 4.0f, 0.0f, 16.0f},
++    {&EndfieldAmdSettings::normReleaseStops, L"NRNormReleaseStops", "Darkening (stops/s)", 0.5f, 0.0f, 16.0f},
++    {&EndfieldAmdSettings::prepBias, L"NRPrepBias", "Exposure bias (EV)", 0.0f, -8.0f, 8.0f},
++    {&EndfieldAmdSettings::prepContrast, L"NRPrepContrast", "Preprocess contrast", 1.0f, 0.5f, 2.0f},
++    {&EndfieldAmdSettings::prepSaturation, L"NRPrepSaturation", "Preprocess saturation", 1.0f, 0.05f, 2.0f},
++};
++
++template<class T>
++bool exposureControlsEqual(const T& lhs, const T& rhs) {
++    for (const auto& control : exposureChoices)
++        if (lhs.*control.field != rhs.*control.field) return false;
++    for (const auto& control : exposureControls)
++        if (lhs.*control.field != rhs.*control.field) return false;
++    return true;
++}
 +
 +inline constexpr LookControl lookControls[] = {
 +    {&EndfieldAmdSettings::lookStrength, L"NRLookStrength", "Strength", 1.f, 0.f, 2.f},
@@ -1445,7 +1495,7 @@ index d296e1c2..6bad7eb8 100644
          state.currentVkFG->SetResource(&res);
      }
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
-index 2580e900..fe98ae73 100644
+index 2580e900..9b446eac 100644
 --- a/OptiScaler/menu/menu_common.cpp
 +++ b/OptiScaler/menu/menu_common.cpp
 @@ -18,6 +18,9 @@
@@ -1458,7 +1508,7 @@ index 2580e900..fe98ae73 100644
  #include <upscalers/nvngx/Nvngx_RR.h>
  #include <framegen/reprojection/Reprojection_Dx12.h>
  #include <framegen/flipmeter/FlipMeterFG_Dx12.h>
-@@ -5498,6 +5501,92 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
+@@ -5498,6 +5501,110 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
          {
              ScopedCard card { "FSR FG Settings" };
 
@@ -1526,6 +1576,24 @@ index 2580e900..fe98ae73 100644
 +                            changed = true;
 +                        }
 +                        ImGui::EndDisabled();
++                        ImGui::TreePop();
++                    }
++                    if (ImGui::TreeNode("Exposure and preprocessing"))
++                    {
++                        for (const auto& control : endfield::exposureChoices) {
++                            if (control.items) {
++                                int value = static_cast<int>(settings.*control.field);
++                                changed |= ImGui::Combo(control.label, &value, control.items);
++                                settings.*control.field = static_cast<uint32_t>(value);
++                            } else {
++                                bool enabled = settings.*control.field != 0;
++                                changed |= ImGui::Checkbox(control.label, &enabled);
++                                settings.*control.field = enabled;
++                            }
++                        }
++                        for (const auto& control : endfield::exposureControls)
++                            changed |= ImGui::SliderFloat(control.label, &(settings.*control.field),
++                                                          control.minimum, control.maximum, "%.2f");
 +                        ImGui::TreePop();
 +                    }
 +                    ImGui::EndDisabled();

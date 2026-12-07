@@ -93,6 +93,22 @@ void draw(reshade::api::effect_runtime*) {
         }
         ImGui::EndDisabled();
     }
+    if (ImGui::CollapsingHeader("Exposure and preprocessing")) {
+        for (const auto& control : endfield::exposureChoices) {
+            if (control.items) {
+                int value = static_cast<int>(settings.*control.field);
+                changed |= ImGui::Combo(control.label, &value, control.items);
+                settings.*control.field = static_cast<uint32_t>(value);
+            } else {
+                bool enabled = settings.*control.field != 0;
+                changed |= ImGui::Checkbox(control.label, &enabled);
+                settings.*control.field = enabled;
+            }
+        }
+        for (const auto& control : endfield::exposureControls)
+            changed |= ImGui::SliderFloat(control.label, &(settings.*control.field),
+                                          control.minimum, control.maximum, "%.2f");
+    }
     if (!changed) return;
     settings.enabled = enabled;
     settings.compareOriginal = compare;

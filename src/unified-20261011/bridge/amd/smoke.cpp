@@ -42,7 +42,9 @@ int main(int argc,char** argv) {
             : stageName == "upscaled" ? ENDFIELD_AMD_UPSCALED : ENDFIELD_AMD_PRESENT;
         const bool present = stage == ENDFIELD_AMD_PRESENT;
         const auto passes = argc >= 5 ? std::stoul(argv[4]) : 1ul;
-        const bool testExposure = argc >= 6 && std::string_view(argv[5]) == "exposure";
+        const auto modeName = argc >= 6 ? std::string_view(argv[5]) : std::string_view{};
+        const bool testPreprocess = modeName == "preprocess";
+        const bool testExposure = modeName == "exposure" || testPreprocess;
         if (testExposure && present)
             throw std::runtime_error("Exposure is an early-stage smoke test");
         if (passes == 0 || passes > ENDFIELD_AMD_MAX_PASSES)
@@ -50,6 +52,8 @@ int main(int argc,char** argv) {
         settings.renderPasses = stage == ENDFIELD_AMD_RENDER ? passes : 0;
         settings.upscaledPasses = stage == ENDFIELD_AMD_UPSCALED ? passes : 0;
         settings.presentPasses = present ? passes : 0;
+        settings.feedMode = 0;
+        settings.preprocess = 0;
         const std::array<VkExtent2D,2> extents{{{displayWidth,displayHeight},{192,192}}};
         for (const auto& extent : extents) {
             const uint32_t width = extent.width;
@@ -91,6 +95,11 @@ int main(int argc,char** argv) {
             vk.upload(hudless,cleanBytes.data(),cleanBytes.size());
             for (uint64_t frameId=1; frameId<=8; ++frameId) {
                 settings.compareOriginal = frameId == 5;
+                settings.preprocess = testPreprocess && frameId >= 7;
+                if (testPreprocess) {
+                    settings.prepExposure = 2;
+                    settings.prepBias = 0.5f;
+                }
                 const bool differentScene = frameId == 4;
                 const bool missingGuides = frameId == 6;
                 settings.intensity = frameId == 8 ? 0.75f : 1.0f;
@@ -159,8 +168,10 @@ int main(int argc,char** argv) {
                     throw std::runtime_error("MochiNR did not report the guide fallback");
                 if (present && frameId == 7 && mode.find("motion history") == std::string_view::npos)
                     throw std::runtime_error("MochiNR did not recover temporal guidance");
-                if (testExposure && recorded && output.exposureFeed != 1)
-                    throw std::runtime_error("The game exposure texture was not used");
+                if (testExposure && recorded && output.exposureFeed != (settings.preprocess ? -1 : 1))
+                    throw std::runtime_error("The brightness source did not switch as expected");
+                if (testPreprocess && frameId == 7 && !output.historyReset)
+                    throw std::runtime_error("Enabling preprocessing did not reset history");
                 std::vector<uint8_t> result(input.size());
                 vk.download(real,result.data(),result.size());
                 if (render && recorded) {
