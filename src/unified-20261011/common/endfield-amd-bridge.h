@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 11u
+#define ENDFIELD_AMD_BRIDGE_ABI 12u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 #define ENDFIELD_AMD_MAX_PASSES 4u
@@ -129,6 +129,7 @@ typedef struct EndfieldAmdSettings {
     float prepBias;
     float prepContrast;
     float prepSaturation;
+    uint32_t toggleKey;
 } EndfieldAmdSettings;
 
 typedef struct EndfieldAmdBridgeApi {
@@ -150,6 +151,8 @@ typedef struct EndfieldAmdBridgeApi {
     void (VKAPI_PTR *getSettings)(EndfieldAmdSettings*);
     void (VKAPI_PTR *setSettings)(const EndfieldAmdSettings*);
     void (VKAPI_PTR *getStatus)(char*, uint32_t);
+    void (VKAPI_PTR *pollToggleKey)(VkBool32 menuVisible);
+    void (VKAPI_PTR *setReShadeMenuVisible)(VkBool32);
 } EndfieldAmdBridgeApi;
 
 typedef const EndfieldAmdBridgeApi* (VKAPI_PTR *PFN_EndfieldAmdBridgeGetApi)(uint32_t, uint32_t);

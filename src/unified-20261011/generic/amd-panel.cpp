@@ -109,11 +109,31 @@ void draw(reshade::api::effect_runtime*) {
             changed |= ImGui::SliderFloat(control.label, &(settings.*control.field),
                                           control.minimum, control.maximum, "%.2f");
     }
+    int toggleKey = static_cast<int>(settings.toggleKey);
+    if (ImGui::InputInt("NR toggle key (0 = off, 117 = F6)", &toggleKey) &&
+        (toggleKey == 0 || (toggleKey >= 8 && toggleKey <= 254))) {
+        settings.toggleKey = static_cast<uint32_t>(toggleKey);
+        changed = true;
+    }
     if (!changed) return;
     settings.enabled = enabled;
     settings.compareOriginal = compare;
     settings.characterMask = character;
     api->setSettings(&settings);
+}
+void clearOverlay(reshade::api::effect_runtime*) {
+    if (const auto* api = bridge())
+        api->setReShadeMenuVisible(VK_FALSE);
+}
+
+bool onOverlay(reshade::api::effect_runtime* runtime, bool open, reshade::api::input_source) {
+    if (open) {
+        if (const auto* api = bridge())
+            api->setReShadeMenuVisible(VK_TRUE);
+    } else {
+        clearOverlay(runtime);
+    }
+    return false;
 }
 }
 
@@ -124,7 +144,11 @@ BOOL WINAPI DllMain(HINSTANCE module,DWORD reason,LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         if (!reshade::register_addon(module)) return FALSE;
         reshade::register_overlay("DLSS5 (NR) - AMD Vulkan",draw);
+        reshade::register_event<reshade::addon_event::reshade_open_overlay>(onOverlay);
+        reshade::register_event<reshade::addon_event::destroy_effect_runtime>(clearOverlay);
     } else if (reason == DLL_PROCESS_DETACH) {
+        reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(clearOverlay);
+        reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(onOverlay);
         reshade::unregister_overlay("DLSS5 (NR) - AMD Vulkan",draw);
         reshade::unregister_addon(module);
     }

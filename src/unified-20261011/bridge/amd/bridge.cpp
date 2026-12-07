@@ -32,6 +32,7 @@ constexpr EndfieldAmdSettings defaults = [] {
         values.*control.field = control.initial;
     for (const auto& control : endfield::exposureControls)
         values.*control.field = control.initial;
+    values.toggleKey = VK_F6;
     return values;
 }();
 EndfieldAmdSettings settings = defaults;
@@ -101,6 +102,10 @@ uint32_t readChoice(const std::filesystem::path& path, const wchar_t* key, uint3
         ? static_cast<uint32_t>(value) : fallback;
 }
 
+uint32_t toggleKeyOrDefault(uint32_t key) {
+    return key == 0 || (key >= 8 && key <= 254) ? key : defaults.toggleKey;
+}
+
 bool sameLook(const EndfieldAmdSettings& lhs, const EndfieldAmdSettings& rhs) {
     return lhs.intensity == rhs.intensity && lhs.localTone == rhs.localTone &&
         lhs.localStructure == rhs.localStructure && lhs.characterMask == rhs.characterMask &&
@@ -128,6 +133,7 @@ void loadSettings() {
         settings.upscaledPasses = readChoice(path, L"NRUpscaledPasses", defaults.upscaledPasses, ENDFIELD_AMD_MAX_PASSES);
         settings.presentPasses = readChoice(path, L"NRPresentPasses", defaults.presentPasses, ENDFIELD_AMD_MAX_PASSES);
         settings.adjustLook = readChoice(path, L"NRLookMode", defaults.adjustLook, 1);
+        settings.toggleKey = toggleKeyOrDefault(readChoice(path, L"NRToggleKey", defaults.toggleKey, 254));
         for (const auto& control : endfield::lookControls)
             settings.*control.field = std::clamp(readSetting(path, control.key, control.initial),
                                                 control.minimum, control.maximum);
@@ -163,7 +169,8 @@ bool saveSettings() noexcept {
              << "NRRenderPasses=" << settings.renderPasses << "\r\n"
              << "NRUpscaledPasses=" << settings.upscaledPasses << "\r\n"
              << "NRPresentPasses=" << settings.presentPasses << "\r\n"
-             << "NRLookMode=" << settings.adjustLook << "\r\n";
+             << "NRLookMode=" << settings.adjustLook << "\r\n"
+             << "NRToggleKey=" << settings.toggleKey << "\r\n";
         const auto writeControls = [&](const auto& controls) {
             for (const auto& control : controls) {
                 const std::wstring_view key(control.key);
@@ -488,7 +495,8 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
         next.*control.field = std::isfinite(input) ? std::clamp(input, control.minimum, control.maximum)
                                                    : control.initial;
     }
-    const bool changed = next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
+    next.toggleKey = toggleKeyOrDefault(value->toggleKey);
+    const bool changed = next.toggleKey != settings.toggleKey || next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
         next.renderPasses != settings.renderPasses || next.upscaledPasses != settings.upscaledPasses ||
         next.presentPasses != settings.presentPasses ||
         adjusted || !sameLook(next, settings) || !endfield::exposureControlsEqual(next, settings);
@@ -798,8 +806,36 @@ void VKAPI_CALL reset(void* instance) {
 
 void VKAPI_CALL destroy(void* instance) { delete static_cast<Bridge*>(instance); }
 
+bool reShadeMenuVisible = false;
+
+void VKAPI_CALL setReShadeMenuVisible(VkBool32 visible) {
+    std::lock_guard lock(settingsMutex);
+    reShadeMenuVisible = visible != VK_FALSE;
+}
+
+void VKAPI_CALL pollToggleKey(VkBool32 menuVisible) {
+    std::lock_guard lock(settingsMutex);
+    loadSettings();
+    static uint32_t lastKey = 0;
+    static bool wasDown = false;
+    static bool wasEligible = false;
+    const auto key = settings.toggleKey;
+    DWORD foregroundProcess = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
+    const bool eligible = !menuVisible && !reShadeMenuVisible && foregroundProcess == GetCurrentProcessId();
+    const bool down = key != 0 && (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+    const bool pressed = eligible && wasEligible && lastKey == key && down && !wasDown;
+    lastKey = key;
+    wasDown = down;
+    wasEligible = eligible;
+    if (pressed) {
+        settings.enabled = !settings.enabled;
+        settingsSaveFailed = !saveSettings();
+    }
+}
+
 const EndfieldAmdBridgeApi api{ENDFIELD_AMD_BRIDGE_ABI,sizeof(EndfieldAmdBridgeApi),
-    create,record,reset,destroy,getSettings,setSettings,getStatus};
+    create,record,reset,destroy,getSettings,setSettings,getStatus,pollToggleKey,setReShadeMenuVisible};
 }
 
 extern "C" __declspec(dllexport) const EndfieldAmdBridgeApi* VKAPI_CALL
