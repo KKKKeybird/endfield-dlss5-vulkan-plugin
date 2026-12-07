@@ -420,7 +420,8 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         output->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         b.resetHistory = false;
         b.lastFrame = frame->frameId;
-        setStatus("MochiNR recorded before Vulkan FSR-FG");
+        setStatus(frame->motion ? "MochiNR recorded before Vulkan FSR-FG (Detail Stability active)"
+                                : "MochiNR recorded before Vulkan FSR-FG (no compatible motion guide)");
         return 1;
     } catch (const std::exception& e) {
         b.failed = true;

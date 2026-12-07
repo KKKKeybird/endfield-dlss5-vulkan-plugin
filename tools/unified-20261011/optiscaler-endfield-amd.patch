@@ -23,7 +23,7 @@ index 3d53f80b..e32d056f 100644
      uint32_t imageHeight = 0;
      uint32_t width = 0; // Used area
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..af3641cf 100644
+index d1e49c0f..3ea7c8ba 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,104 @@
@@ -387,7 +387,7 @@ index d1e49c0f..af3641cf 100644
 +    frame.reset = _amdReset || reset;
 +    const auto slot = config.frameID % BUFFER_COUNT;
 +    // Currently only use full, unjittered guides. The RenoDX stage can copy them from the tagged image.
-+    if (!IsJitteredMVs() && !_constants.flags[FG_Flags::Async] &&
++    if (!IsJitteredMVs() &&
 +        frame.region.offset.x == 0 && frame.region.offset.y == 0 &&
 +        frame.region.extent.width == frame.extent.width && frame.region.extent.height == frame.extent.height &&
 +        motion.image != VK_NULL_HANDLE && motion.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
