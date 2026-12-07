@@ -844,6 +844,21 @@ index b8caf9f4..5d105f79 100644
          // Element coordinates and more for cooperative matrices, only on top of the base extension
          if (HasExtension(newExtensionList, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
              addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
+index d3c64489..8fbee66f 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
+@@ -303,7 +303,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+     auto& upscalerIndex =
+         Config::Instance()->FfxUpscalerIndexFor(_customUpscaler != nullptr ? _customUpscaler->name : "");
+     _name = "FSR";
+-    parse_version(versions.names[upscalerIndex.value_or_default()]);
++    const auto& provider = versions.names[upscalerIndex.value_or_default()];
++    parse_version(provider);
++    LOG_INFO("Vulkan FFX upscaler created: {}", provider);
+ 
+     SetInit(true);
+ 
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
 index 00000000..0f0ed863
