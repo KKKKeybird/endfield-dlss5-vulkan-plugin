@@ -34,8 +34,12 @@ int main(int argc,char** argv) {
         settings.enabled = 1;
         settings.compareOriginal = 0;
         api->setSettings(&settings);
-        const uint32_t displayWidth = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[1])) : 128;
-        const uint32_t displayHeight = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 128;
+        const uint32_t displayWidth = argc >= 3 ? static_cast<uint32_t>(std::stoul(argv[1])) : 128;
+        const uint32_t displayHeight = argc >= 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 128;
+        const std::string_view stageName = argc == 4 ? argv[3] : "present";
+        const auto stage = stageName == "render" ? ENDFIELD_AMD_RENDER
+            : stageName == "upscaled" ? ENDFIELD_AMD_UPSCALED : ENDFIELD_AMD_PRESENT;
+        const bool present = stage == ENDFIELD_AMD_PRESENT;
         const std::array<VkExtent2D,2> extents{{{displayWidth,displayHeight},{192,192}}};
         for (const auto& extent : extents) {
             const uint32_t width = extent.width;
@@ -79,6 +83,7 @@ int main(int argc,char** argv) {
                 uint32_t recorded = 0;
                 vk.one_shot([&](VkCommandBuffer cmd) {
                     EndfieldAmdFrame frame{};
+                    frame.stage = stage;
                     frame.frameId = frameId; frame.swapchainGeneration = width;
                     frame.commandBuffer = cmd; frame.realColor = real.handle; frame.realLayout = real.layout;
                     frame.hudlessColor = hudless.handle; frame.hudlessLayout = hudless.layout;
@@ -107,17 +112,17 @@ int main(int argc,char** argv) {
                 api->getStatus(status,sizeof(status));
                 std::printf("%ux%u frame %llu recorded=%u: %s\n",width,height,
                             (unsigned long long)frameId,recorded,status);
-                if (settings.compareOriginal ? recorded != 0 : (!recorded || !output.hudlessColor))
+                if (settings.compareOriginal ? recorded != 0 : (!recorded || (present && !output.hudlessColor)))
                     throw std::runtime_error(status);
                 const std::string_view mode(status);
-                if (missingGuides && mode.find("no compatible motion guide") == std::string_view::npos)
+                if (present && missingGuides && mode.find("no compatible motion guide") == std::string_view::npos)
                     throw std::runtime_error("MochiNR did not report the guide fallback");
-                if (frameId == 7 && mode.find("motion history") == std::string_view::npos)
+                if (present && frameId == 7 && mode.find("motion history") == std::string_view::npos)
                     throw std::runtime_error("MochiNR did not recover temporal guidance");
                 std::vector<uint8_t> result(original.size());
                 vk.download(real,result.data(),result.size());
-                const bool expectedEdit = !differentScene && !settings.compareOriginal;
-                if ((result != input) != expectedEdit || result[(2*width+2)*4] != 255)
+                const bool expectedEdit = (!present || !differentScene) && !settings.compareOriginal;
+                if ((result != input) != expectedEdit || (present && result[(2*width+2)*4] != 255))
                     throw std::runtime_error("NR output or HUD mask mismatch");
                 for (uint32_t y=0; y<height; ++y) {
                     for (uint32_t x=0; x<width; ++x) {

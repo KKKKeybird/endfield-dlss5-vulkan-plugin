@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 5u
+#define ENDFIELD_AMD_BRIDGE_ABI 6u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 
@@ -28,6 +28,12 @@ typedef struct EndfieldAmdHost {
     VkBool32 workgroupMemoryExplicitLayout;
     VkBool32 bufferDeviceAddress;
 } EndfieldAmdHost;
+
+typedef enum EndfieldAmdStage {
+    ENDFIELD_AMD_PRESENT = 0,
+    ENDFIELD_AMD_RENDER = 1,
+    ENDFIELD_AMD_UPSCALED = 2,
+} EndfieldAmdStage;
 
 typedef struct EndfieldAmdFrame {
     uint64_t frameId;
@@ -59,6 +65,7 @@ typedef struct EndfieldAmdFrame {
     VkExtent2D depthExtent;
     VkImageUsageFlags depthUsage;
     VkBool32 depthInverted;
+    EndfieldAmdStage stage;
 } EndfieldAmdFrame;
 
 typedef struct EndfieldAmdOutput {
@@ -85,9 +92,11 @@ typedef struct EndfieldAmdBridgeApi {
     uint32_t size;
     // All context operations run on the serialized host render path.
     void* (VKAPI_PTR *create)(const EndfieldAmdHost*);
-    // Zero preserves vanilla FG. The plug-in may have recorded private scratch work.
+    // Zero preserves the caller's color. The plugin may have recorded private scratch work.
     // A successful record restores both borrowed images to their incoming layouts.
     // Until the host drains GPU work, the provider may not free its returned image.
+    // Render/Upscaled replace realColor in its incoming layout and do not return a HUD-less image.
+    // A context owns one stage and may be reused only after the prior command buffer completes.
     uint32_t (VKAPI_PTR *record)(void*, const EndfieldAmdFrame*, EndfieldAmdOutput*);
     void (VKAPI_PTR *reset)(void*);
     void (VKAPI_PTR *destroy)(void*);

@@ -173,6 +173,7 @@ struct Bridge {
     VkExtent2D extent{};
     VkExtent2D sceneExtent{};
     VkFormat format{};
+    EndfieldAmdStage point = ENDFIELD_AMD_PRESENT;
     uint32_t scale{};
     uint64_t generation{};
     uint64_t lastFrame{};
@@ -221,11 +222,34 @@ struct Bridge {
 
     void build(const EndfieldAmdFrame& frame, uint32_t percent) {
         const auto device = host.device;
+        point = frame.stage;
+        const bool present = point == ENDFIELD_AMD_PRESENT;
         const auto pluginFolder = moduleDirectory(module);
         const auto localData = pluginFolder/"dlssnr-amd"/"CC_SILVER_AARDWOLD.bin";
         const auto folder = std::filesystem::is_regular_file(localData) ? pluginFolder : moduleDirectory(nullptr);
         if (!std::filesystem::is_regular_file(folder/"dlssnr-amd"/"CC_SILVER_AARDWOLD.bin"))
             throw std::runtime_error("Missing CC_SILVER_AARDWOLD.bin");
+        if (present) buildComposition(frame, pluginFolder);
+        for (size_t i = 5; i < images.size(); ++i) {
+            auto& image = images[i];
+            VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            info.imageType = VK_IMAGE_TYPE_2D;
+            info.format = frame.format;
+            info.extent = {frame.region.extent.width, frame.region.extent.height, 1};
+            info.mipLevels = info.arrayLayers = 1;
+            info.samples = VK_SAMPLE_COUNT_1_BIT;
+            info.usage = kTransfer;
+            check(vkCreateImage(device, &info, nullptr, &image.image));
+            VkMemoryRequirements requirements;
+            vkGetImageMemoryRequirements(device, image.image, &requirements);
+            image.memory = allocate(requirements);
+            check(vkBindImageMemory(device, image.image, image.memory, 0));
+        }
+        buildRuntime(frame, percent, folder);
+    }
+
+    void buildComposition(const EndfieldAmdFrame& frame, const std::filesystem::path& pluginFolder) {
+        const auto device = host.device;
         const auto shaderPath = pluginFolder/"endfield-amd-composite.spv";
         std::ifstream shader(shaderPath,std::ios::binary|std::ios::ate);
         if (!shader || shader.tellg() <= 0 || shader.tellg()%4 != 0)
@@ -235,24 +259,23 @@ struct Bridge {
         if (!shader.read(reinterpret_cast<char*>(code.data()),static_cast<std::streamsize>(code.size()*4)))
             throw std::runtime_error("Cannot read composition shader");
 
-        for (size_t i=0; i<images.size(); ++i) {
+        for (size_t i=0; i<5; ++i) {
             const bool output = i==4;
-            const bool scene = i>=5;
-            const auto size = scene ? frame.region.extent : frame.extent;
+            const auto size = frame.extent;
             auto& img = images[i];
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             info.imageType = VK_IMAGE_TYPE_2D;
-            info.format = output || scene ? frame.format : VK_FORMAT_R8G8B8A8_UNORM;
+            info.format = output ? frame.format : VK_FORMAT_R8G8B8A8_UNORM;
             info.extent = {size.width,size.height,1};
             info.mipLevels = info.arrayLayers = 1;
             info.samples = VK_SAMPLE_COUNT_1_BIT;
-            info.usage = kTransfer | (output ? VK_IMAGE_USAGE_SAMPLED_BIT : scene ? 0u : VK_IMAGE_USAGE_STORAGE_BIT);
+            info.usage = kTransfer | (output ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_STORAGE_BIT);
             check(vkCreateImage(device,&info,nullptr,&img.image));
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(device,img.image,&req);
             img.memory = allocate(req);
             check(vkBindImageMemory(device,img.image,img.memory,0));
-            if (!output && !scene) {
+            if (!output) {
                 VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                 view.image = img.image;
                 view.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -319,9 +342,12 @@ struct Bridge {
         vkDestroyShaderModule(device,shaderModule,nullptr);
         check(result);
 
+    }
+
+    void buildRuntime(const EndfieldAmdFrame& frame, uint32_t percent, const std::filesystem::path& folder) {
         nr::HostDevice adopted{};
         adopted.instance = host.instance; adopted.physical = host.physicalDevice;
-        adopted.device = device; adopted.queue = host.queue; adopted.queue_family = host.queueFamily;
+        adopted.device = host.device; adopted.queue = host.queue; adopted.queue_family = host.queueFamily;
         adopted.arch = nr::arch::GpuArch::rdna4;
         adopted.buffer_device_address = host.bufferDeviceAddress != 0;
         nr::renodx::StageConfig sc{};
@@ -330,7 +356,7 @@ struct Bridge {
         sc.nr_width = std::max(32u,sc.width*percent/100);
         sc.nr_height = std::max(32u,sc.height*percent/100);
         sc.frame_format = frame.format;
-        sc.present = 1;
+        sc.present = frame.stage == ENDFIELD_AMD_PRESENT ? 1 : 0;
         nr::RuntimeConfig rc{};
         rc.root = utf8(folder); rc.network = 0;
         rc.width = sc.nr_width; rc.height = sc.nr_height;
@@ -441,7 +467,10 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         setStatus("Logical device lacks required MochiNR features");
         return 0;
     }
-    if (!frame->commandBuffer || !frame->realColor || !frame->hudlessColor || frame->realColor == frame->hudlessColor ||
+    const bool present = frame->stage == ENDFIELD_AMD_PRESENT;
+    if (!present && frame->stage != ENDFIELD_AMD_RENDER && frame->stage != ENDFIELD_AMD_UPSCALED) return 0;
+    if (!frame->commandBuffer || !frame->realColor ||
+        (present && (!frame->hudlessColor || frame->realColor == frame->hudlessColor)) ||
         !frame->extent.width || !frame->extent.height || frame->frameId == b.lastFrame) return 0;
     const auto region = frame->region;
     if (region.offset.x < 0 || region.offset.y < 0 || !region.extent.width || !region.extent.height ||
@@ -457,7 +486,7 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             setStatus("Building MochiNR Vulkan pipelines");
             b.build(*frame,s.modelPercent);
         }
-        if (b.generation != frame->swapchainGeneration || b.scale != s.modelPercent ||
+        if (b.point != frame->stage || b.generation != frame->swapchainGeneration || b.scale != s.modelPercent ||
             b.extent.width != frame->extent.width || b.extent.height != frame->extent.height ||
             b.sceneExtent.width != region.extent.width || b.sceneExtent.height != region.extent.height ||
             b.format != frame->format) {
@@ -467,23 +496,28 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
 
         const auto cmd = frame->commandBuffer;
         const auto real = frame->realColor;
-        const auto clean = frame->hudlessColor;
+        const auto clean = present ? frame->hudlessColor : real;
+        const auto cleanLayout = present ? frame->hudlessLayout : frame->realLayout;
         const auto enhanced = b.images[4].image;
         for (const auto& image : b.images)
-            barrier(cmd,image.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL);
+            if (image.image) barrier(cmd,image.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL);
 
-        barrier(cmd,real,frame->realLayout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        copy(cmd,real,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[0].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
-        barrier(cmd,real,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,frame->realLayout);
-        if (frame->hudlessLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-            barrier(cmd,clean,frame->hudlessLayout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[1].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
-        copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
+        if (present) {
+            barrier(cmd,real,frame->realLayout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            copy(cmd,real,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[0].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
+            barrier(cmd,real,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,frame->realLayout);
+        }
+        if (cleanLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            barrier(cmd,clean,cleanLayout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (present) {
+            copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[1].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
+            copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
+        }
         copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[5].image,VK_IMAGE_LAYOUT_GENERAL,
              region.extent,region.offset);
         sync(cmd);
-        if (frame->hudlessLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-            barrier(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,frame->hudlessLayout);
+        if (cleanLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            barrier(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,cleanLayout);
 
         nr::renodx::Settings look{};
         look.style = s.style;
@@ -496,6 +530,7 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         look.detail_stability = s.detailStability;
         b.stage->set(look);
         nr::renodx::StageFrame stageFrame{};
+        stageFrame.after_upscale = frame->stage != ENDFIELD_AMD_RENDER;
         stageFrame.colour = {b.images[5].image,frame->format,region.extent.width,region.extent.height};
         stageFrame.output = {b.images[6].image,frame->format,region.extent.width,region.extent.height};
         stageFrame.fast_motion_available = false;
@@ -566,35 +601,48 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         }
 
         sync(cmd);
-        copy(cmd,b.images[6].image,VK_IMAGE_LAYOUT_GENERAL,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,
-             region.extent,{},region.offset);
-        vkCmdFillBuffer(cmd,b.counter,0,sizeof(uint32_t),0);
-        sync(cmd);
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,b.pipeline);
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,b.layout,0,1,&b.set,0,nullptr);
-        std::array<uint32_t,5> args{static_cast<uint32_t>(region.offset.x),static_cast<uint32_t>(region.offset.y),
-                                    region.extent.width,region.extent.height,0};
-        const auto dispatch = [&] {
-            vkCmdPushConstants(cmd,b.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(args),args.data());
-            vkCmdDispatch(cmd,(b.extent.width+7)/8,(b.extent.height+7)/8,1);
-        };
-        dispatch();
-        sync(cmd);
-        args[4] = 1;
-        dispatch();
-        sync(cmd);
-        copy(cmd,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,enhanced,VK_IMAGE_LAYOUT_GENERAL,b.extent);
-        barrier(cmd,enhanced,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        barrier(cmd,real,frame->realLayout,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        copy(cmd,b.images[3].image,VK_IMAGE_LAYOUT_GENERAL,real,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,b.extent);
-        barrier(cmd,real,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,frame->realLayout);
-        output->hudlessColor = enhanced;
-        output->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (!present) {
+            barrier(cmd,real,frame->realLayout,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            copy(cmd,b.images[6].image,VK_IMAGE_LAYOUT_GENERAL,real,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 region.extent,{},region.offset);
+            barrier(cmd,real,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,frame->realLayout);
+        } else {
+            copy(cmd,b.images[6].image,VK_IMAGE_LAYOUT_GENERAL,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,
+                 region.extent,{},region.offset);
+            vkCmdFillBuffer(cmd,b.counter,0,sizeof(uint32_t),0);
+            sync(cmd);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,b.pipeline);
+            vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,b.layout,0,1,&b.set,0,nullptr);
+            std::array<uint32_t,5> args{static_cast<uint32_t>(region.offset.x),static_cast<uint32_t>(region.offset.y),
+                                        region.extent.width,region.extent.height,0};
+            const auto dispatch = [&] {
+                vkCmdPushConstants(cmd,b.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(args),args.data());
+                vkCmdDispatch(cmd,(b.extent.width+7)/8,(b.extent.height+7)/8,1);
+            };
+            dispatch();
+            sync(cmd);
+            args[4] = 1;
+            dispatch();
+            sync(cmd);
+            copy(cmd,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,enhanced,VK_IMAGE_LAYOUT_GENERAL,b.extent);
+            barrier(cmd,enhanced,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            barrier(cmd,real,frame->realLayout,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            copy(cmd,b.images[3].image,VK_IMAGE_LAYOUT_GENERAL,real,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,b.extent);
+            barrier(cmd,real,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,frame->realLayout);
+            output->hudlessColor = enhanced;
+            output->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
         b.resetHistory = false;
         b.usedTemporal = temporal;
         b.lastFrame = frame->frameId;
         b.lastRegion = region;
         b.lastLook = s;
+        if (!present) {
+            setStatus(frame->stage == ENDFIELD_AMD_RENDER
+                ? "MochiNR recorded before Vulkan FSR upscaling"
+                : "MochiNR recorded after Vulkan FSR upscaling");
+            return 1;
+        }
         const char* temporalStatus = b.runtime->motion_without_depth()
             ? "MochiNR recorded before Vulkan FSR-FG (motion history; depth sampling disabled by MochiNR)"
             : "MochiNR recorded before Vulkan FSR-FG (same-frame depth + motion history)";
