@@ -1355,10 +1355,10 @@ index b8caf9f4..5d105f79 100644
          if (HasExtension(newExtensionList, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
              addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-index d3c64489..14d6f4f4 100644
+index d3c64489..8ecb5492 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-@@ -7,9 +7,84 @@
+@@ -7,9 +7,117 @@
  #include "MathUtils.h"
  #include <fsr4/FSR4DriverProviderVk.h>
  #include <fsr4/FSR4Models.h>
@@ -1371,14 +1371,16 @@ index d3c64489..14d6f4f4 100644
 +namespace
 +{
 +void RetireEndfieldLayer(VkDevice device, VkCommandBuffer cmd, uint64_t recording,
-+                        const EndfieldAmdBridgeApi* api, void* context)
++                        const EndfieldAmdBridgeApi* api, void* context, VkEvent completed)
 +{
 +    if (Hudfix_Vk::RecordingRetired(device, cmd, recording) || recording == 0)
 +    {
 +        api->destroy(context);
++        if (completed != VK_NULL_HANDLE)
++            vkDestroyEvent(device, completed, nullptr);
 +        return;
 +    }
-+    DeferredRelease::Enqueue([=] { RetireEndfieldLayer(device, cmd, recording, api, context); },
++    DeferredRelease::Enqueue([=] { RetireEndfieldLayer(device, cmd, recording, api, context, completed); },
 +                             reinterpret_cast<uint64_t>(device));
 +}
 +}
@@ -1388,8 +1390,17 @@ index d3c64489..14d6f4f4 100644
 +    for (auto& layer : _endfieldLayers)
 +    {
 +        if (layer.context != nullptr)
-+            RetireEndfieldLayer(Device, layer.command, layer.recording, _endfieldBridge, layer.context);
++            RetireEndfieldLayer(Device, layer.command, layer.recording, _endfieldBridge, layer.context, layer.completed);
 +        layer = {};
++    }
++}
++
++void FFXFeatureVk::EndfieldLayerStatus(EndfieldLayer& layer, EndfieldAmdStage stage, std::string_view reason)
++{
++    if (reason != layer.lastReason)
++    {
++        layer.lastReason = reason;
++        LOG_DEBUG("Endfield Vulkan NR {}: {}", stage == ENDFIELD_AMD_RENDER ? "Render" : "Upscaled", reason);
 +    }
 +}
 +
@@ -1397,9 +1408,16 @@ index d3c64489..14d6f4f4 100644
 +                                      const EndfieldAmdSettings& settings)
 +{
 +    const auto recording = Hudfix_Vk::GetRecording(Device, frame.commandBuffer);
-+    if (!recording.id || !recording.oneTimeSubmit ||
-+        (layer.recording && !Hudfix_Vk::RecordingRetired(Device, layer.command, layer.recording)))
++    if (!recording.id || !recording.oneTimeSubmit)
 +    {
++        EndfieldLayerStatus(layer, frame.stage, "waiting for a tracked one-time primary command buffer");
++        layer.reset = true;
++        return;
++    }
++    const bool previousRetired = Hudfix_Vk::RecordingRetired(Device, layer.command, layer.recording);
++    if (layer.recording && !previousRetired)
++    {
++        EndfieldLayerStatus(layer, frame.stage, "previous command buffer still owns the NR resources");
 +        layer.reset = true;
 +        return;
 +    }
@@ -1408,15 +1426,19 @@ index d3c64489..14d6f4f4 100644
 +    const auto host = fg ? fg->AmdUpscalerHost(Device, recording.family) : std::nullopt;
 +    if (!host)
 +    {
++        EndfieldLayerStatus(layer, frame.stage, "no reserved upload queue in the command buffer's family");
 +        layer.reset = true;
 +        return;
 +    }
 +
-+    if (layer.context && (layer.extent.width != frame.region.extent.width ||
++    // Reset/re-begin also retires a buffer that the app discarded. Its GPU work did not initialize history.
++    const bool discarded = layer.recording && vkGetEventStatus(Device, layer.completed) != VK_EVENT_SET;
++    if (layer.context && (discarded || layer.extent.width != frame.region.extent.width ||
 +        layer.extent.height != frame.region.extent.height || layer.format != frame.format ||
 +        layer.percent != settings.modelPercent))
 +    {
 +        _endfieldBridge->destroy(layer.context);
++        vkDestroyEvent(Device, layer.completed, nullptr);
 +        layer = {};
 +    }
 +    if (layer.context == nullptr)
@@ -1424,18 +1446,29 @@ index d3c64489..14d6f4f4 100644
 +        layer.context = _endfieldBridge->create(&*host);
 +        if (layer.context == nullptr)
 +            return;
++        const VkEventCreateInfo event { VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
++        if (vkCreateEvent(Device, &event, nullptr, &layer.completed) != VK_SUCCESS)
++        {
++            _endfieldBridge->destroy(layer.context);
++            layer = {};
++            return;
++        }
 +        layer.extent = frame.region.extent;
 +        layer.format = frame.format;
 +        layer.percent = settings.modelPercent;
 +        layer.reset = true;
 +    }
 +    frame.reset = frame.reset || layer.reset;
++    if (vkResetEvent(Device, layer.completed) != VK_SUCCESS)
++        return;
 +    EndfieldAmdOutput output {};
 +    // A failed record may still have emitted private work into the game command buffer.
 +    layer.command = frame.commandBuffer;
 +    layer.recording = recording.id;
 +    auto lock = fg->LockAmdUploadQueue();
 +    layer.reset = _endfieldBridge->record(layer.context, &frame, &output) == 0;
++    vkCmdSetEvent(frame.commandBuffer, layer.completed, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++    EndfieldLayerStatus(layer, frame.stage, layer.reset ? "bridge deferred or declined the dispatch" : "recorded");
 +    if (frame.reset && !layer.reset)
 +        LOG_INFO("Endfield Vulkan NR {} layer recorded", frame.stage == ENDFIELD_AMD_RENDER ? "Render" : "Upscaled");
 +}
@@ -1443,7 +1476,7 @@ index d3c64489..14d6f4f4 100644
  static inline uint32_t ffxApiGetSurfaceFormatVKLocal(VkFormat fmt)
  {
      switch (fmt)
-@@ -303,7 +378,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+@@ -303,7 +411,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
      auto& upscalerIndex =
          Config::Instance()->FfxUpscalerIndexFor(_customUpscaler != nullptr ? _customUpscaler->name : "");
      _name = "FSR";
@@ -1454,7 +1487,7 @@ index d3c64489..14d6f4f4 100644
 
      SetInit(true);
 
-@@ -706,6 +783,106 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -706,6 +816,107 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          }
      }
 
@@ -1507,6 +1540,7 @@ index d3c64489..14d6f4f4 100644
 +            subresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
 +            subresource.baseMipLevel != 0 || subresource.baseArrayLayer != 0)
 +        {
++            EndfieldLayerStatus(layer, stage, "color has unsupported usage, extent or subresource");
 +            layer.reset = true;
 +            return;
 +        }
@@ -1561,7 +1595,7 @@ index d3c64489..14d6f4f4 100644
      LOG_DEBUG("Dispatch!!");
      auto result = _ffx->Dispatch(&_context, &params.header);
 
-@@ -715,5 +892,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -715,5 +926,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          return false;
      }
 
@@ -1570,7 +1604,7 @@ index d3c64489..14d6f4f4 100644
      return true;
  }
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
-index a7927979..31fbbe6a 100644
+index a7927979..7a22588d 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
 @@ -6,6 +6,7 @@
@@ -1581,7 +1615,7 @@ index a7927979..31fbbe6a 100644
 
  class FFXFeatureVk : public FFXFeature, public IFeature_Vk
  {
-@@ -26,6 +27,21 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+@@ -26,6 +27,24 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
 
      // Last logged inputs of the driver provided FSR 4
      std::string _lastFsr4Inputs;
@@ -1589,21 +1623,24 @@ index a7927979..31fbbe6a 100644
 +    struct EndfieldLayer
 +    {
 +        void* context = nullptr;
++        VkEvent completed = VK_NULL_HANDLE;
 +        VkCommandBuffer command = VK_NULL_HANDLE;
 +        uint64_t recording = 0;
 +        VkExtent2D extent {};
 +        VkFormat format = VK_FORMAT_UNDEFINED;
 +        uint32_t percent = 0;
 +        bool reset = true;
++        std::string_view lastReason {};
 +    };
 +    std::array<EndfieldLayer, 2> _endfieldLayers {};
 +    const EndfieldAmdBridgeApi* _endfieldBridge = nullptr;
 +    void RecordEndfieldLayer(EndfieldLayer& layer, EndfieldAmdFrame& frame, const EndfieldAmdSettings& settings);
++    static void EndfieldLayerStatus(EndfieldLayer& layer, EndfieldAmdStage stage, std::string_view reason);
 +    void ReleaseEndfieldLayers();
 
    protected:
      bool InitFFX(const NVSDK_NGX_Parameter* InParameters);
-@@ -53,6 +69,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+@@ -53,6 +72,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
          if (State::Instance().isShuttingDown)
              return;
 
