@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 8u
+#define ENDFIELD_AMD_BRIDGE_ABI 9u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 #define ENDFIELD_AMD_MAX_PASSES 4u
@@ -72,6 +72,8 @@ typedef struct EndfieldAmdFrame {
 typedef struct EndfieldAmdOutput {
     VkImage hudlessColor;
     VkImageLayout layout;
+    VkImage renderColor;
+    char reason[256];
 } EndfieldAmdOutput;
 
 typedef struct EndfieldAmdSettings {
@@ -116,7 +118,9 @@ typedef struct EndfieldAmdBridgeApi {
     // Zero preserves the caller's color. The plugin may have recorded private scratch work.
     // A successful record restores both borrowed images to their incoming layouts.
     // Until the host drains GPU work, the provider may not free its returned image.
-    // Render/Upscaled replace realColor in its incoming layout and do not return a HUD-less image.
+    // Render returns a sampled replacement without writing to realColor.
+    // Upscaled writes back to realColor in its incoming layout.
+    // The reason belongs to this invocation and is available on a declined record.
     // A context owns one stage and may be reused only after the prior command buffer completes.
     uint32_t (VKAPI_PTR *record)(void*, const EndfieldAmdFrame*, EndfieldAmdOutput*);
     void (VKAPI_PTR *reset)(void*);

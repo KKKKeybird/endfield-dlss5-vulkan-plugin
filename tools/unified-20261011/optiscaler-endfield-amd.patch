@@ -59,11 +59,13 @@ index 3d53f80b..9f7363b9 100644
 
      std::vector<ExtraQueue> _extraQueues;
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..c7d43019 100644
+index d1e49c0f..8d889339 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-@@ -2,11 +2,120 @@
+@@ -1,12 +1,122 @@
+ #include "pch.h"
  #include "FSRFG_Vk.h"
++#include <menu/menu_overlay_vk.h>
 
  #include <State.h>
 +#include <Util.h>
@@ -183,7 +185,7 @@ index d1e49c0f..c7d43019 100644
  static void fgLogCallback(uint32_t type, const wchar_t* message)
  {
      auto message_str = wstring_to_string(std::wstring(message));
-@@ -164,6 +273,12 @@ FSRFG_Vk::FSRFG_Vk() : IFGFeature_Vk(), IFGFeature()
+@@ -164,6 +274,12 @@ FSRFG_Vk::FSRFG_Vk() : IFGFeature_Vk(), IFGFeature()
      _extraQueues.resize(3);
      _extraQueues[PresentQueue].present = true;
      _extraQueues[AsyncComputeQueue].flags = VK_QUEUE_COMPUTE_BIT;
@@ -196,7 +198,7 @@ index d1e49c0f..c7d43019 100644
  }
 
  FSRFG_Vk::~FSRFG_Vk() { Shutdown(); }
-@@ -268,6 +383,27 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -268,6 +384,27 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      LOG_INFO("Using {} FG swapchain from {}", UsesDriver() ? "driver" : "SDK",
               Util::ModulePath(_ffxSwapchain->dll).filename().string());
 
@@ -224,7 +226,7 @@ index d1e49c0f..c7d43019 100644
      ffxCreateContextDescFrameGenerationSwapChainVersionVKV2 swapchainVersion {};
      swapchainVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VERSION_VK_V2;
      swapchainVersion.version = FFX_FGSWAPCHAIN_VERSION_VK_V2;
-@@ -306,6 +442,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -306,6 +443,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      }
 
      auto result = _ffxSwapchain->CreateContext(&_swapChainContext, &desc.header, nullptr);
@@ -240,7 +242,7 @@ index d1e49c0f..c7d43019 100644
      LOG_INFO("Swapchain context creation result: {}", FfxApiProxy::ReturnCodeToString(result));
 
      if (result != FFX_API_RETURN_OK)
-@@ -323,6 +468,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -323,6 +469,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      _swapchainAllocator = pAllocator;
      _swapchainFormat = pCreateInfo->imageFormat;
      _swapchainExtent = pCreateInfo->imageExtent;
@@ -248,7 +250,7 @@ index d1e49c0f..c7d43019 100644
      *pSwapchain = _swapchain;
 
      return true;
-@@ -384,7 +530,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
+@@ -384,25 +531,23 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
          else
          {
              _fgFramePresentId++;
@@ -257,7 +259,34 @@ index d1e49c0f..c7d43019 100644
          }
      }
 
-@@ -421,7 +567,25 @@ void FSRFG_Vk::ReleaseSwapchainContext()
+-    VkResult result;
+-
+-    if (prepared == VK_NULL_HANDLE)
++    auto presentInfo = *pPresentInfo;
++    if (prepared != VK_NULL_HANDLE)
+     {
+-        result = _functions.pOutQueuePresentKHR(queue, pPresentInfo);
+-    }
+-    else
+-    {
+-        // The prepare waited for the game's semaphores, the present only for the prepare
+-        auto presentInfo = *pPresentInfo;
++        // Prepare waited for the game. The menu and driver present now wait in order.
+         presentInfo.waitSemaphoreCount = 1;
+         presentInfo.pWaitSemaphores = &prepared;
+-
+-        result = _functions.pOutQueuePresentKHR(queue, &presentInfo);
+     }
++    if (AmdBridgeRequested() && !MenuOverlayVk::QueuePresent(queue, &presentInfo, true))
++    {
++        LOG_ERROR("FSR-FG menu submission failed");
++        return VK_ERROR_OUT_OF_DATE_KHR;
++    }
++    const auto result = _functions.pOutQueuePresentKHR(queue, &presentInfo);
+
+     // Enshrouded treats VK_ERROR_OUT_OF_DATE_KHR from acquire as fatal, suboptimal asks for a new swapchain
+     if (_swapchainOutdated && result == VK_SUCCESS)
+@@ -421,7 +566,25 @@ void FSRFG_Vk::ReleaseSwapchainContext()
  {
      OwnedLockGuard lock(Mutex, 1);
 
@@ -283,7 +312,7 @@ index d1e49c0f..c7d43019 100644
 
      if (_swapChainContext != nullptr)
      {
-@@ -573,6 +737,9 @@ void FSRFG_Vk::CreateContext()
+@@ -573,6 +736,9 @@ void FSRFG_Vk::CreateContext()
          override.versionId = state.ffxFGVersionIds[index];
          _version.parse_version(state.ffxFGVersionNames[index]);
 
@@ -293,7 +322,7 @@ index d1e49c0f..c7d43019 100644
          override.header.pNext = createFg.header.pNext;
          createFg.header.pNext = &override.header;
      }
-@@ -591,7 +758,8 @@ void FSRFG_Vk::CreateContext()
+@@ -591,7 +757,8 @@ void FSRFG_Vk::CreateContext()
          result = _ffx->CreateContext(&_fgContext, &createFg.header, nullptr);
      }
 
@@ -303,7 +332,7 @@ index d1e49c0f..c7d43019 100644
 
      _contextFlags = flags;
      _isActive = result == FFX_API_RETURN_OK;
-@@ -658,8 +826,16 @@ void FSRFG_Vk::QueryVersions()
+@@ -658,8 +825,16 @@ void FSRFG_Vk::QueryVersions()
 
      void* deviceContext = _device != VK_NULL_HANDLE ? &backendDesc.vkDevice : nullptr;
 
@@ -322,7 +351,7 @@ index d1e49c0f..c7d43019 100644
 
      auto config = Config::Instance();
 
-@@ -718,6 +894,7 @@ void FSRFG_Vk::Activate()
+@@ -718,6 +893,7 @@ void FSRFG_Vk::Activate()
      {
          _isActive = true;
          _lastDispatchedFrame = 0;
@@ -330,7 +359,7 @@ index d1e49c0f..c7d43019 100644
      }
  }
 
-@@ -727,7 +904,10 @@ void FSRFG_Vk::Deactivate()
+@@ -727,7 +903,10 @@ void FSRFG_Vk::Deactivate()
          return;
 
      if (_fgContext == nullptr || ConfigureEnabled(false) == FFX_API_RETURN_OK)
@@ -341,7 +370,7 @@ index d1e49c0f..c7d43019 100644
  }
 
  void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
-@@ -795,13 +975,216 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +974,216 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
 
@@ -559,7 +588,7 @@ index d1e49c0f..c7d43019 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1268,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -885,7 +1267,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      _hudlessInCopy[fIndex] = false;
 
@@ -569,7 +598,7 @@ index d1e49c0f..c7d43019 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1305,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1304,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
 
@@ -610,7 +639,7 @@ index d1e49c0f..c7d43019 100644
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1349,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1348,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -626,7 +655,7 @@ index d1e49c0f..c7d43019 100644
 
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1405,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1404,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
 
@@ -641,7 +670,7 @@ index d1e49c0f..c7d43019 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
 
-@@ -1001,10 +1435,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1434,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -666,7 +695,7 @@ index d1e49c0f..c7d43019 100644
      UiUnblendSubmitted(fIndex, unblended);
 
      return _preparedSemaphore[fIndex];
-@@ -1038,11 +1486,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1038,11 +1485,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
      {
          LOG_WARN("Cancel dispatch, frameID: {}", params->frameID);
          params->numGeneratedFrames = 0;
@@ -764,8 +793,191 @@ index 209c299c..d8ca1f4f 100644
      void Activate() override final;
      void Deactivate() override final;
      void DestroyFGContext() override final;
+diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
+new file mode 100644
+index 00000000..9f6e818d
+--- /dev/null
++++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <stdint.h>
++#include <vulkan/vulkan.h>
++
++#define ENDFIELD_AMD_BRIDGE_ABI 9u
++#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
++#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
++#define ENDFIELD_AMD_MAX_PASSES 4u
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct EndfieldAmdHost {
++    VkInstance instance;
++    VkPhysicalDevice physicalDevice;
++    VkDevice device;
++    VkQueue queue;
++    uint32_t queueFamily;
++    // Capabilities enabled on the logical device, not merely supported by the adapter.
++    VkBool32 shaderFloat16;
++    VkBool32 storageBuffer16BitAccess;
++    VkBool32 storageBuffer8BitAccess;
++    VkBool32 shaderFloat8;
++    VkBool32 cooperativeMatrix;
++    VkBool32 subgroupSizeControl;
++    VkBool32 workgroupMemoryExplicitLayout;
++    VkBool32 bufferDeviceAddress;
++} EndfieldAmdHost;
++
++typedef enum EndfieldAmdStage {
++    ENDFIELD_AMD_PRESENT = 0,
++    ENDFIELD_AMD_RENDER = 1,
++    ENDFIELD_AMD_UPSCALED = 2,
++} EndfieldAmdStage;
++
++typedef struct EndfieldAmdFrame {
++    uint64_t frameId;
++    uint64_t swapchainGeneration;
++    uint32_t imageIndex;
++    VkCommandBuffer commandBuffer;
++    VkImage realColor;
++    VkImageLayout realLayout;
++    VkImage hudlessColor;
++    VkImageLayout hudlessLayout;
++    VkFormat format;
++    VkExtent2D extent;
++    VkRect2D region;
++    VkBool32 reset;
++    VkImage motion;
++    VkImageLayout motionLayout;
++    VkFormat motionFormat;
++    VkOffset2D motionOffset;
++    VkExtent2D motionExtent;
++    VkExtent2D motionTextureExtent;
++    VkImageUsageFlags motionUsage;
++    // Convert the stored backward vectors to normalized screen units.
++    float motionScaleX;
++    float motionScaleY;
++    VkImage depth;
++    VkImageLayout depthLayout;
++    VkFormat depthFormat;
++    VkOffset2D depthOffset;
++    VkExtent2D depthExtent;
++    VkImageUsageFlags depthUsage;
++    VkBool32 depthInverted;
++    EndfieldAmdStage stage;
++} EndfieldAmdFrame;
++
++typedef struct EndfieldAmdOutput {
++    VkImage hudlessColor;
++    VkImageLayout layout;
++    VkImage renderColor;
++    char reason[256];
++} EndfieldAmdOutput;
++
++typedef struct EndfieldAmdSettings {
++    uint32_t enabled;
++    uint32_t compareOriginal;
++    uint32_t modelPercent;
++    float intensity;
++    float localTone;
++    float localStructure;
++    uint32_t characterMask;
++    uint32_t style;
++    float skinStructure;
++    uint32_t independentSkin;
++    uint32_t detailStability;
++    uint32_t renderPasses;
++    uint32_t upscaledPasses;
++    uint32_t presentPasses;
++    uint32_t adjustLook;
++    float lookStrength;
++    float lookBrighten;
++    float lookDarken;
++    float lookMaxBrighten;
++    float lookMaxDarken;
++    float lookColour;
++    float lookHue;
++    float lookMaxColour;
++    float lookShadows;
++    float lookMidtones;
++    float lookHighlights;
++    float lookTone;
++    float lookDetail;
++    float lookDetailRadius;
++    float lookHalo;
++    float lookHaloBright;
++} EndfieldAmdSettings;
++
++typedef struct EndfieldAmdBridgeApi {
++    uint32_t version;
++    uint32_t size;
++    // All context operations run on the serialized host render path.
++    void* (VKAPI_PTR *create)(const EndfieldAmdHost*);
++    // Zero preserves the caller's color. The plugin may have recorded private scratch work.
++    // A successful record restores both borrowed images to their incoming layouts.
++    // Until the host drains GPU work, the provider may not free its returned image.
++    // Render returns a sampled replacement without writing to realColor.
++    // Upscaled writes back to realColor in its incoming layout.
++    // The reason belongs to this invocation and is available on a declined record.
++    // A context owns one stage and may be reused only after the prior command buffer completes.
++    uint32_t (VKAPI_PTR *record)(void*, const EndfieldAmdFrame*, EndfieldAmdOutput*);
++    void (VKAPI_PTR *reset)(void*);
++    void (VKAPI_PTR *destroy)(void*);
++    // Settings and the status copy are safe to call from the overlay thread.
++    void (VKAPI_PTR *getSettings)(EndfieldAmdSettings*);
++    void (VKAPI_PTR *setSettings)(const EndfieldAmdSettings*);
++    void (VKAPI_PTR *getStatus)(char*, uint32_t);
++} EndfieldAmdBridgeApi;
++
++typedef const EndfieldAmdBridgeApi* (VKAPI_PTR *PFN_EndfieldAmdBridgeGetApi)(uint32_t, uint32_t);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/OptiScaler/framegen/ffx/endfield-amd-look.hpp b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
+new file mode 100644
+index 00000000..37723dc5
+--- /dev/null
++++ b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "endfield-amd-bridge.h"
++
++namespace endfield {
++struct LookControl {
++    float EndfieldAmdSettings::*field;
++    const wchar_t* key;
++    const char* label;
++    float initial;
++    float minimum;
++    float maximum;
++};
++
++inline constexpr LookControl lookControls[] = {
++    {&EndfieldAmdSettings::lookStrength, L"NRLookStrength", "Strength", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookBrighten, L"NRLookBrighten", "Brighten", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookDarken, L"NRLookDarken", "Darken", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookMaxBrighten, L"NRLookMaxBrighten", "Max brighten (stops)", 0.f, 0.f, 4.f},
++    {&EndfieldAmdSettings::lookMaxDarken, L"NRLookMaxDarken", "Max darken (stops)", 0.f, 0.f, 4.f},
++    {&EndfieldAmdSettings::lookColour, L"NRLookColour", "Colour", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookHue, L"NRLookHue", "Hue", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookMaxColour, L"NRLookMaxColour", "Max colour (stops)", 0.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookShadows, L"NRLookShadows", "Shadows", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookMidtones, L"NRLookMidtones", "Midtones", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookHighlights, L"NRLookHighlights", "Highlights", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookTone, L"NRLookTone", "Tone", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookDetail, L"NRLookDetail", "Detail", 1.f, 0.f, 2.f},
++    {&EndfieldAmdSettings::lookDetailRadius, L"NRLookDetailRadius", "Detail radius (%)", 1.f, 0.25f, 4.f},
++    {&EndfieldAmdSettings::lookHalo, L"NRLookHalo", "Dark halo suppression", 0.f, 0.f, 1.f},
++    {&EndfieldAmdSettings::lookHaloBright, L"NRLookHaloBrightSide", "Bright halo suppression", 0.f, 0.f, 1.f},
++};
++}
 diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
-index ea9208cc..6a1d2d75 100644
+index ea9208cc..cea08a38 100644
 --- a/OptiScaler/hooks/Vulkan_Hooks.cpp
 +++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
 @@ -689,6 +689,7 @@ static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAll
@@ -800,6 +1012,32 @@ index ea9208cc..6a1d2d75 100644
      }
 
      if (result == VK_SUCCESS && Config::Instance()->OverlayMenu.value_or_default())
+@@ -973,8 +982,13 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
+     VkPresentInfoKHR localPresentInfo {};
+     memcpy(&localPresentInfo, pPresentInfo, sizeof(VkPresentInfoKHR));
+
+-    // render menu if needed
+-    if (!dxgiBacked && !MenuOverlayVk::QueuePresent(queue, &localPresentInfo))
++    const bool fgPresent = !dxgiBacked && fg != nullptr && localPresentInfo.swapchainCount == 1 &&
++                           fg->OwnsSwapchain(localPresentInfo.pSwapchains[0]);
++
++    // FSR-FG draws the menu after Prepare, so NR sees the scene before the menu is drawn.
++    const bool menuAfterPrepare = fgPresent && dynamic_cast<FSRFG_Vk*>(fg) != nullptr &&
++                                  FSRFG_Vk::AmdBridgeRequested();
++    if (!dxgiBacked && !menuAfterPrepare && !MenuOverlayVk::QueuePresent(queue, &localPresentInfo))
+     {
+         LOG_ERROR("QueuePresent: false!");
+         return VK_ERROR_OUT_OF_DATE_KHR;
+@@ -986,9 +1000,6 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
+     if (!dxgiBacked)
+         InputCommon::update();
+
+-    const bool fgPresent = !dxgiBacked && fg != nullptr && localPresentInfo.swapchainCount == 1 &&
+-                           fg->OwnsSwapchain(localPresentInfo.pSwapchains[0]);
+-
+     MenuCommon::FGOutputPresents(fgPresent && fg->IsActive() && !fg->IsPaused());
+
+     if (fgPresent)
 diff --git a/OptiScaler/hudfix/Hudfix_Vk.cpp b/OptiScaler/hudfix/Hudfix_Vk.cpp
 index 9bae2a71..8456a23e 100644
 --- a/OptiScaler/hudfix/Hudfix_Vk.cpp
@@ -1305,6 +1543,44 @@ index 2580e900..fe98ae73 100644
              // The output resets an index from a game with more FFX versions
              if (_ffxFGIndex < 0 || _ffxFGIndex >= (int) state.ffxFGVersionNames.size())
                  _ffxFGIndex = config->FfxFGIndex.value_or_default();
+diff --git a/OptiScaler/menu/menu_overlay_vk.cpp b/OptiScaler/menu/menu_overlay_vk.cpp
+index 3df94786..dd5e574a 100644
+--- a/OptiScaler/menu/menu_overlay_vk.cpp
++++ b/OptiScaler/menu/menu_overlay_vk.cpp
+@@ -578,7 +578,7 @@ void MenuOverlayVk::DeviceCreated(VkDevice device, const VkDeviceCreateInfo* pCr
+     }
+ }
+
+-bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
++bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo, bool afterPrepare)
+ {
+     LOG_FUNC();
+
+@@ -688,9 +688,9 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
+
+             // Submit queue and semaphores
+             LOG_DEBUG("waitSemaphoreCount: {0}", pPresentInfo->waitSemaphoreCount);
+-            // Blur copies the image with a transfer, so everything has to wait for the game
++            // Wait before touching the backbuffer when blur copies it or Prepare has just updated it.
+             std::vector<VkPipelineStageFlags> waitStages(pPresentInfo->waitSemaphoreCount,
+-                                                         blurMenu ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
++                                                         blurMenu || afterPrepare ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+                                                                   : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+             VkSubmitInfo submit_info = {};
+diff --git a/OptiScaler/menu/menu_overlay_vk.h b/OptiScaler/menu/menu_overlay_vk.h
+index 2f169abd..26d475a4 100644
+--- a/OptiScaler/menu/menu_overlay_vk.h
++++ b/OptiScaler/menu/menu_overlay_vk.h
+@@ -9,7 +9,7 @@ void CreateSwapchain(VkDevice device, VkPhysicalDevice pd, VkInstance instance,
+                      const VkSwapchainCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks* pAllocator,
+                      VkSwapchainKHR* pSwapchain);
+ void DeviceCreated(VkDevice device, const VkDeviceCreateInfo* pCreateInfo);
+-bool QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo);
++bool QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo, bool afterPrepare = false);
+ // With a swapchain, only when the menu is still on it
+ void DestroyVulkanObjects(bool shutdown, VkDevice device = VK_NULL_HANDLE, VkSwapchainKHR swapchain = VK_NULL_HANDLE);
+
 diff --git a/OptiScaler/spoofing/Vulkan_Spoofing.cpp b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
 index b8caf9f4..5d105f79 100644
 --- a/OptiScaler/spoofing/Vulkan_Spoofing.cpp
@@ -1377,10 +1653,10 @@ index b8caf9f4..5d105f79 100644
          if (HasExtension(newExtensionList, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
              addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-index d3c64489..a6cf51ca 100644
+index d3c64489..d4192206 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-@@ -7,9 +7,119 @@
+@@ -7,9 +7,145 @@
  #include "MathUtils.h"
  #include <fsr4/FSR4DriverProviderVk.h>
  #include <fsr4/FSR4Models.h>
@@ -1426,7 +1702,7 @@ index d3c64489..a6cf51ca 100644
 +    }
 +}
 +
-+void FFXFeatureVk::RecordEndfieldLayer(EndfieldLayer& layer, EndfieldAmdFrame& frame,
++VkImage FFXFeatureVk::RecordEndfieldLayer(EndfieldLayer& layer, EndfieldAmdFrame& frame,
 +                                      const EndfieldAmdSettings& settings)
 +{
 +    const auto recording = Hudfix_Vk::GetRecording(Device, frame.commandBuffer);
@@ -1434,14 +1710,19 @@ index d3c64489..a6cf51ca 100644
 +    {
 +        EndfieldLayerStatus(layer, frame.stage, "waiting for a tracked one-time primary command buffer");
 +        layer.reset = true;
-+        return;
++        return VK_NULL_HANDLE;
 +    }
 +    const bool previousRetired = Hudfix_Vk::RecordingRetired(Device, layer.command, layer.recording);
 +    if (layer.recording && !previousRetired)
 +    {
-+        EndfieldLayerStatus(layer, frame.stage, "previous command buffer still owns the NR resources");
++        if (!layer.reportedBusy)
++        {
++            LOG_DEBUG("Endfield Vulkan NR {}: previous command buffer still owns the NR resources",
++                      frame.stage == ENDFIELD_AMD_RENDER ? "Render" : "Upscaled");
++            layer.reportedBusy = true;
++        }
 +        layer.reset = true;
-+        return;
++        return VK_NULL_HANDLE;
 +    }
 +
 +    const auto* fg = dynamic_cast<const FSRFG_Vk*>(State::Instance().currentVkFG);
@@ -1450,15 +1731,16 @@ index d3c64489..a6cf51ca 100644
 +    {
 +        EndfieldLayerStatus(layer, frame.stage, "no reserved upload queue in the command buffer's family");
 +        layer.reset = true;
-+        return;
++        return VK_NULL_HANDLE;
 +    }
 +
 +    // Reset/re-begin also retires a buffer that the app discarded. Its GPU work did not initialize history.
 +    const bool discarded = layer.recording && vkGetEventStatus(Device, layer.completed) != VK_EVENT_SET;
 +    const auto passes = frame.stage == ENDFIELD_AMD_RENDER ? settings.renderPasses : settings.upscaledPasses;
-+    if (layer.context && (discarded || layer.passes != passes || layer.extent.width != frame.region.extent.width ||
-+        layer.extent.height != frame.region.extent.height || layer.format != frame.format ||
-+        layer.percent != settings.modelPercent))
++    if (layer.context && (discarded || layer.passes != passes || layer.extent.width != frame.extent.width ||
++        layer.extent.height != frame.extent.height || layer.region.width != frame.region.extent.width ||
++        layer.region.height != frame.region.extent.height || layer.format != frame.format ||
++        layer.percent != settings.modelPercent || layer.family != recording.family))
 +    {
 +        _endfieldBridge->destroy(layer.context);
 +        vkDestroyEvent(Device, layer.completed, nullptr);
@@ -1468,15 +1750,17 @@ index d3c64489..a6cf51ca 100644
 +    {
 +        layer.context = _endfieldBridge->create(&*host);
 +        if (layer.context == nullptr)
-+            return;
++            return VK_NULL_HANDLE;
 +        const VkEventCreateInfo event { VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
 +        if (vkCreateEvent(Device, &event, nullptr, &layer.completed) != VK_SUCCESS)
 +        {
 +            _endfieldBridge->destroy(layer.context);
 +            layer = {};
-+            return;
++            return VK_NULL_HANDLE;
 +        }
-+        layer.extent = frame.region.extent;
++        layer.extent = frame.extent;
++        layer.region = frame.region.extent;
++        layer.family = recording.family;
 +        layer.format = frame.format;
 +        layer.percent = settings.modelPercent;
 +        layer.passes = passes;
@@ -1484,7 +1768,7 @@ index d3c64489..a6cf51ca 100644
 +    }
 +    frame.reset = frame.reset || layer.reset;
 +    if (vkResetEvent(Device, layer.completed) != VK_SUCCESS)
-+        return;
++        return VK_NULL_HANDLE;
 +    EndfieldAmdOutput output {};
 +    // A failed record may still have emitted private work into the game command buffer.
 +    layer.command = frame.commandBuffer;
@@ -1492,15 +1776,33 @@ index d3c64489..a6cf51ca 100644
 +    auto lock = fg->LockAmdUploadQueue();
 +    layer.reset = _endfieldBridge->record(layer.context, &frame, &output) == 0;
 +    vkCmdSetEvent(frame.commandBuffer, layer.completed, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-+    EndfieldLayerStatus(layer, frame.stage, layer.reset ? "bridge deferred or declined the dispatch" : "recorded");
-+    if (frame.reset && !layer.reset)
-+        LOG_INFO("Endfield Vulkan NR {} layer recorded", frame.stage == ENDFIELD_AMD_RENDER ? "Render" : "Upscaled");
++    const auto* stageName = frame.stage == ENDFIELD_AMD_RENDER ? "Render" : "Upscaled";
++    if (layer.reset)
++    {
++        const auto* reason = output.reason[0] ? output.reason : "Bridge returned no reason";
++        if (layer.lastBridgeFailure != reason)
++        {
++            layer.lastBridgeFailure = reason;
++            LOG_WARN("Endfield Vulkan NR {} declined: {} (frame {}, recording {}, family {}, format {}, layout {}, "
++                     "image {}x{}, region {}x{}, motion {}, depth {})", stageName, reason, frame.frameId, recording.id,
++                     recording.family, static_cast<int>(frame.format), static_cast<int>(frame.realLayout),
++                     frame.extent.width, frame.extent.height, frame.region.extent.width, frame.region.extent.height,
++                     frame.motion != VK_NULL_HANDLE, frame.depth != VK_NULL_HANDLE);
++        }
++        return VK_NULL_HANDLE;
++    }
++    const bool firstRecord = layer.lastReason != "recorded" || !layer.lastBridgeFailure.empty();
++    layer.lastBridgeFailure.clear();
++    EndfieldLayerStatus(layer, frame.stage, "recorded");
++    if (firstRecord)
++        LOG_INFO("Endfield Vulkan NR {} layer recorded", stageName);
++    return output.renderColor;
 +}
 +
  static inline uint32_t ffxApiGetSurfaceFormatVKLocal(VkFormat fmt)
  {
      switch (fmt)
-@@ -303,7 +413,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+@@ -303,7 +439,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
      auto& upscalerIndex =
          Config::Instance()->FfxUpscalerIndexFor(_customUpscaler != nullptr ? _customUpscaler->name : "");
      _name = "FSR";
@@ -1511,7 +1813,7 @@ index d3c64489..a6cf51ca 100644
 
      SetInit(true);
 
-@@ -706,6 +818,107 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -706,6 +844,113 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          }
      }
 
@@ -1547,17 +1849,18 @@ index d3c64489..a6cf51ca 100644
 +    }
 +
 +    const auto recordEndfield = [&](size_t index, EndfieldAmdStage stage, const NVSDK_NGX_Resource_VK* color,
-+                                   VkExtent2D area, VkImageLayout layout, bool selected)
++                                   VkExtent2D area, VkImageLayout layout, bool selected) -> VkImage
 +    {
 +        auto& layer = _endfieldLayers[index];
 +        if (!selected || !endfieldSettings.enabled || endfieldSettings.compareOriginal ||
 +            endfieldSettings.intensity == 0.0f || color == nullptr || !area.width || !area.height)
 +        {
 +            layer.reset = true;
-+            return;
++            return VK_NULL_HANDLE;
 +        }
 +        const auto& view = color->Resource.ImageViewInfo;
-+        constexpr auto transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        const VkImageUsageFlags transfer = stage == ENDFIELD_AMD_RENDER ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT
++                                                                        : VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 +        const auto usage = Hudfix_Vk::ImageUsage(Device, view.Image);
 +        const auto& subresource = view.SubresourceRange;
 +        if ((usage & transfer) != transfer || area.width > view.Width || area.height > view.Height ||
@@ -1566,7 +1869,7 @@ index d3c64489..a6cf51ca 100644
 +        {
 +            EndfieldLayerStatus(layer, stage, "color has unsupported usage, extent or subresource");
 +            layer.reset = true;
-+            return;
++            return VK_NULL_HANDLE;
 +        }
 +        EndfieldAmdFrame frame {};
 +        frame.stage = stage;
@@ -1611,15 +1914,20 @@ index d3c64489..a6cf51ca 100644
 +                frame.depthInverted = DepthInverted();
 +            }
 +        }
-+        RecordEndfieldLayer(layer, frame, endfieldSettings);
++        return RecordEndfieldLayer(layer, frame, endfieldSettings);
 +    };
 +
-+    recordEndfield(0, ENDFIELD_AMD_RENDER, paramColor, {params.renderSize.width, params.renderSize.height},
-+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, endfieldSettings.renderPasses != 0);
++    if (const auto color = recordEndfield(0, ENDFIELD_AMD_RENDER, paramColor,
++                                         {params.renderSize.width, params.renderSize.height},
++                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, endfieldSettings.renderPasses != 0))
++    {
++        params.color.resource = color;
++        params.color.description.usage = FFX_API_RESOURCE_USAGE_READ_ONLY;
++    }
      LOG_DEBUG("Dispatch!!");
      auto result = _ffx->Dispatch(&_context, &params.header);
 
-@@ -715,5 +928,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -715,5 +960,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          return false;
      }
 
@@ -1628,7 +1936,7 @@ index d3c64489..a6cf51ca 100644
      return true;
  }
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
-index a7927979..f3d0c398 100644
+index a7927979..20073913 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
 @@ -6,6 +6,7 @@
@@ -1639,7 +1947,7 @@ index a7927979..f3d0c398 100644
 
  class FFXFeatureVk : public FFXFeature, public IFeature_Vk
  {
-@@ -26,6 +27,25 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+@@ -26,6 +27,29 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
 
      // Last logged inputs of the driver provided FSR 4
      std::string _lastFsr4Inputs;
@@ -1651,21 +1959,25 @@ index a7927979..f3d0c398 100644
 +        VkCommandBuffer command = VK_NULL_HANDLE;
 +        uint64_t recording = 0;
 +        VkExtent2D extent {};
++        VkExtent2D region {};
++        uint32_t family = VK_QUEUE_FAMILY_IGNORED;
 +        VkFormat format = VK_FORMAT_UNDEFINED;
 +        uint32_t percent = 0;
 +        uint32_t passes = 0;
 +        bool reset = true;
-+        std::string_view lastReason {};
++        bool reportedBusy = false;
++        std::string lastBridgeFailure {};
++        std::string lastReason {};
 +    };
 +    std::array<EndfieldLayer, 2> _endfieldLayers {};
 +    const EndfieldAmdBridgeApi* _endfieldBridge = nullptr;
-+    void RecordEndfieldLayer(EndfieldLayer& layer, EndfieldAmdFrame& frame, const EndfieldAmdSettings& settings);
++    VkImage RecordEndfieldLayer(EndfieldLayer& layer, EndfieldAmdFrame& frame, const EndfieldAmdSettings& settings);
 +    static void EndfieldLayerStatus(EndfieldLayer& layer, EndfieldAmdStage stage, std::string_view reason);
 +    void ReleaseEndfieldLayers();
 
    protected:
      bool InitFFX(const NVSDK_NGX_Parameter* InParameters);
-@@ -53,6 +73,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+@@ -53,6 +77,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
          if (State::Instance().isShuttingDown)
              return;
 
@@ -1673,182 +1985,3 @@ index a7927979..f3d0c398 100644
          if (_context != nullptr && _ffx != nullptr)
              _ffx->DestroyContext(&_context, NULL);
      }
-diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-new file mode 100644
-index 00000000..9a96664e
---- /dev/null
-+++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-@@ -0,0 +1,134 @@
-+// SPDX-License-Identifier: MIT
-+#pragma once
-+
-+#include <stdint.h>
-+#include <vulkan/vulkan.h>
-+
-+#define ENDFIELD_AMD_BRIDGE_ABI 8u
-+#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
-+#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
-+#define ENDFIELD_AMD_MAX_PASSES 4u
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+typedef struct EndfieldAmdHost {
-+    VkInstance instance;
-+    VkPhysicalDevice physicalDevice;
-+    VkDevice device;
-+    VkQueue queue;
-+    uint32_t queueFamily;
-+    // Capabilities enabled on the logical device, not merely supported by the adapter.
-+    VkBool32 shaderFloat16;
-+    VkBool32 storageBuffer16BitAccess;
-+    VkBool32 storageBuffer8BitAccess;
-+    VkBool32 shaderFloat8;
-+    VkBool32 cooperativeMatrix;
-+    VkBool32 subgroupSizeControl;
-+    VkBool32 workgroupMemoryExplicitLayout;
-+    VkBool32 bufferDeviceAddress;
-+} EndfieldAmdHost;
-+
-+typedef enum EndfieldAmdStage {
-+    ENDFIELD_AMD_PRESENT = 0,
-+    ENDFIELD_AMD_RENDER = 1,
-+    ENDFIELD_AMD_UPSCALED = 2,
-+} EndfieldAmdStage;
-+
-+typedef struct EndfieldAmdFrame {
-+    uint64_t frameId;
-+    uint64_t swapchainGeneration;
-+    uint32_t imageIndex;
-+    VkCommandBuffer commandBuffer;
-+    VkImage realColor;
-+    VkImageLayout realLayout;
-+    VkImage hudlessColor;
-+    VkImageLayout hudlessLayout;
-+    VkFormat format;
-+    VkExtent2D extent;
-+    VkRect2D region;
-+    VkBool32 reset;
-+    VkImage motion;
-+    VkImageLayout motionLayout;
-+    VkFormat motionFormat;
-+    VkOffset2D motionOffset;
-+    VkExtent2D motionExtent;
-+    VkExtent2D motionTextureExtent;
-+    VkImageUsageFlags motionUsage;
-+    // Convert the stored backward vectors to normalized screen units.
-+    float motionScaleX;
-+    float motionScaleY;
-+    VkImage depth;
-+    VkImageLayout depthLayout;
-+    VkFormat depthFormat;
-+    VkOffset2D depthOffset;
-+    VkExtent2D depthExtent;
-+    VkImageUsageFlags depthUsage;
-+    VkBool32 depthInverted;
-+    EndfieldAmdStage stage;
-+} EndfieldAmdFrame;
-+
-+typedef struct EndfieldAmdOutput {
-+    VkImage hudlessColor;
-+    VkImageLayout layout;
-+} EndfieldAmdOutput;
-+
-+typedef struct EndfieldAmdSettings {
-+    uint32_t enabled;
-+    uint32_t compareOriginal;
-+    uint32_t modelPercent;
-+    float intensity;
-+    float localTone;
-+    float localStructure;
-+    uint32_t characterMask;
-+    uint32_t style;
-+    float skinStructure;
-+    uint32_t independentSkin;
-+    uint32_t detailStability;
-+    uint32_t renderPasses;
-+    uint32_t upscaledPasses;
-+    uint32_t presentPasses;
-+    uint32_t adjustLook;
-+    float lookStrength;
-+    float lookBrighten;
-+    float lookDarken;
-+    float lookMaxBrighten;
-+    float lookMaxDarken;
-+    float lookColour;
-+    float lookHue;
-+    float lookMaxColour;
-+    float lookShadows;
-+    float lookMidtones;
-+    float lookHighlights;
-+    float lookTone;
-+    float lookDetail;
-+    float lookDetailRadius;
-+    float lookHalo;
-+    float lookHaloBright;
-+} EndfieldAmdSettings;
-+
-+typedef struct EndfieldAmdBridgeApi {
-+    uint32_t version;
-+    uint32_t size;
-+    // All context operations run on the serialized host render path.
-+    void* (VKAPI_PTR *create)(const EndfieldAmdHost*);
-+    // Zero preserves the caller's color. The plugin may have recorded private scratch work.
-+    // A successful record restores both borrowed images to their incoming layouts.
-+    // Until the host drains GPU work, the provider may not free its returned image.
-+    // Render/Upscaled replace realColor in its incoming layout and do not return a HUD-less image.
-+    // A context owns one stage and may be reused only after the prior command buffer completes.
-+    uint32_t (VKAPI_PTR *record)(void*, const EndfieldAmdFrame*, EndfieldAmdOutput*);
-+    void (VKAPI_PTR *reset)(void*);
-+    void (VKAPI_PTR *destroy)(void*);
-+    // Settings and the status copy are safe to call from the overlay thread.
-+    void (VKAPI_PTR *getSettings)(EndfieldAmdSettings*);
-+    void (VKAPI_PTR *setSettings)(const EndfieldAmdSettings*);
-+    void (VKAPI_PTR *getStatus)(char*, uint32_t);
-+} EndfieldAmdBridgeApi;
-+
-+typedef const EndfieldAmdBridgeApi* (VKAPI_PTR *PFN_EndfieldAmdBridgeGetApi)(uint32_t, uint32_t);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-diff --git a/OptiScaler/framegen/ffx/endfield-amd-look.hpp b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
-new file mode 100644
-index 00000000..37723dc5
---- /dev/null
-+++ b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
-@@ -0,0 +1,33 @@
-+// SPDX-License-Identifier: MIT
-+#pragma once
-+#include "endfield-amd-bridge.h"
-+
-+namespace endfield {
-+struct LookControl {
-+    float EndfieldAmdSettings::*field;
-+    const wchar_t* key;
-+    const char* label;
-+    float initial;
-+    float minimum;
-+    float maximum;
-+};
-+
-+inline constexpr LookControl lookControls[] = {
-+    {&EndfieldAmdSettings::lookStrength, L"NRLookStrength", "Strength", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookBrighten, L"NRLookBrighten", "Brighten", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookDarken, L"NRLookDarken", "Darken", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookMaxBrighten, L"NRLookMaxBrighten", "Max brighten (stops)", 0.f, 0.f, 4.f},
-+    {&EndfieldAmdSettings::lookMaxDarken, L"NRLookMaxDarken", "Max darken (stops)", 0.f, 0.f, 4.f},
-+    {&EndfieldAmdSettings::lookColour, L"NRLookColour", "Colour", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookHue, L"NRLookHue", "Hue", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookMaxColour, L"NRLookMaxColour", "Max colour (stops)", 0.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookShadows, L"NRLookShadows", "Shadows", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookMidtones, L"NRLookMidtones", "Midtones", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookHighlights, L"NRLookHighlights", "Highlights", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookTone, L"NRLookTone", "Tone", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookDetail, L"NRLookDetail", "Detail", 1.f, 0.f, 2.f},
-+    {&EndfieldAmdSettings::lookDetailRadius, L"NRLookDetailRadius", "Detail radius (%)", 1.f, 0.25f, 4.f},
-+    {&EndfieldAmdSettings::lookHalo, L"NRLookHalo", "Dark halo suppression", 0.f, 0.f, 1.f},
-+    {&EndfieldAmdSettings::lookHaloBright, L"NRLookHaloBrightSide", "Bright halo suppression", 0.f, 0.f, 1.f},
-+};
-+}

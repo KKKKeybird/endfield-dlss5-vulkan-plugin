@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -182,7 +183,7 @@ struct Bridge {
     explicit Bridge(const EndfieldAmdHost& host) : host(host) {}
     ~Bridge() { release(); }
     EndfieldAmdHost host;
-    std::array<Image,7> images{};
+    std::array<Image,8> images{};
     VkBuffer counter{};
     VkDeviceMemory counterMemory{};
     VkDescriptorPool pool{};
@@ -204,7 +205,7 @@ struct Bridge {
     bool resetHistory = true;
     bool usedTemporal = false;
     bool temporalAvailable = false;
-    bool failed = false;
+    std::array<char,256> failure{};
 
     void release() {
         stage.reset();
@@ -252,15 +253,19 @@ struct Bridge {
         if (!std::filesystem::is_regular_file(folder/"dlssnr-amd"/"CC_SILVER_AARDWOLD.bin"))
             throw std::runtime_error("Missing CC_SILVER_AARDWOLD.bin");
         if (present) buildComposition(frame, pluginFolder);
-        for (size_t i = 5; i < images.size(); ++i) {
+        const bool render = point == ENDFIELD_AMD_RENDER;
+        for (size_t i = 5; i < (render ? images.size() : 7); ++i) {
             auto& image = images[i];
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             info.imageType = VK_IMAGE_TYPE_2D;
             info.format = frame.format;
-            info.extent = {frame.region.extent.width, frame.region.extent.height, 1};
+            const bool renderOutput = i == 7;
+            const auto size = renderOutput ? frame.extent : frame.region.extent;
+            info.extent = {size.width, size.height, 1};
             info.mipLevels = info.arrayLayers = 1;
             info.samples = VK_SAMPLE_COUNT_1_BIT;
             info.usage = kTransfer;
+            if (renderOutput) info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
             check(vkCreateImage(device, &info, nullptr, &image.image));
             VkMemoryRequirements requirements;
             vkGetImageMemoryRequirements(device, image.image, &requirements);
@@ -492,6 +497,11 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
     if (!instance || !frame || !output) return 0;
     *output = {};
     auto& b = *static_cast<Bridge*>(instance);
+    const auto decline = [&](const char* reason) {
+        std::snprintf(output->reason,sizeof(output->reason),"%s",reason);
+        setStatus(reason);
+        return 0u;
+    };
     EndfieldAmdSettings s{};
     getSettings(&s);
     uint32_t passes = 0;
@@ -502,25 +512,29 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
     }
     if (!passes || !s.enabled || s.compareOriginal || s.intensity == 0) {
         b.resetHistory = true;
-        setStatus("Showing original FSR frame");
-        return 0;
+        return decline("Showing original FSR frame");
     }
     if (!b.host.shaderFloat16 || !b.host.storageBuffer16BitAccess || !b.host.storageBuffer8BitAccess ||
         !b.host.shaderFloat8 || !b.host.cooperativeMatrix || !b.host.subgroupSizeControl ||
         !b.host.workgroupMemoryExplicitLayout) {
-        setStatus("Logical device lacks required MochiNR features");
-        return 0;
+        return decline("Logical device lacks required MochiNR features");
     }
     const bool present = frame->stage == ENDFIELD_AMD_PRESENT;
-    if (!present && frame->stage != ENDFIELD_AMD_RENDER && frame->stage != ENDFIELD_AMD_UPSCALED) return 0;
+    const bool render = frame->stage == ENDFIELD_AMD_RENDER;
+    if (!present && !render && frame->stage != ENDFIELD_AMD_UPSCALED)
+        return decline("Invalid NR stage");
     if (!frame->commandBuffer || !frame->realColor ||
         (present && (!frame->hudlessColor || frame->realColor == frame->hudlessColor)) ||
-        !frame->extent.width || !frame->extent.height || frame->frameId == b.lastFrame) return 0;
+        !frame->extent.width || !frame->extent.height)
+        return decline("Missing command buffer, color image or extent");
+    if (frame->frameId == b.lastFrame)
+        return decline("Frame already recorded");
     const auto region = frame->region;
     if (region.offset.x < 0 || region.offset.y < 0 || !region.extent.width || !region.extent.height ||
         uint64_t(region.offset.x)+region.extent.width>frame->extent.width ||
-        uint64_t(region.offset.y)+region.extent.height>frame->extent.height) return 0;
-    if (b.failed) return 0;
+        uint64_t(region.offset.y)+region.extent.height>frame->extent.height)
+        return decline("Image region is outside the color extent");
+    if (b.failure[0]) return decline(b.failure.data());
     try {
         if (!b.stage) {
             VkPhysicalDeviceProperties gpu{};
@@ -535,8 +549,7 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             b.extent.width != frame->extent.width || b.extent.height != frame->extent.height ||
             b.sceneExtent.width != region.extent.width || b.sceneExtent.height != region.extent.height ||
             b.format != frame->format) {
-            setStatus("Waiting for host to retire old Vulkan resources");
-            return 0;
+            return decline("Waiting for host to retire old Vulkan resources");
         }
 
         const auto cmd = frame->commandBuffer;
@@ -558,6 +571,9 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[1].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
             copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
         }
+        if (render && (region.offset.x || region.offset.y ||
+            region.extent.width != b.extent.width || region.extent.height != b.extent.height))
+            copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[7].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
         copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[5].image,VK_IMAGE_LAYOUT_GENERAL,
              region.extent,region.offset);
         sync(cmd);
@@ -662,12 +678,20 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         });
         if (count != passes || applied != passes) {
             b.resetHistory = true;
-            setStatus("MochiNR did not apply to this frame");
+            std::snprintf(output->reason,sizeof(output->reason),
+                          "MochiNR applied %u/%u passes (stage recorded %u)",applied,passes,count);
+            setStatus(output->reason);
             return 0;
         }
 
         sync(cmd);
-        if (!present) {
+        if (render) {
+            const auto result = b.images[7].image;
+            copy(cmd,b.images[6].image,VK_IMAGE_LAYOUT_GENERAL,result,VK_IMAGE_LAYOUT_GENERAL,
+                 region.extent,{},region.offset);
+            barrier(cmd,result,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            output->renderColor = result;
+        } else if (!present) {
             barrier(cmd,real,frame->realLayout,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             copy(cmd,b.images[6].image,VK_IMAGE_LAYOUT_GENERAL,real,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                  region.extent,{},region.offset);
@@ -717,13 +741,11 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
                                 : "MochiNR recorded before Vulkan FSR-FG (no compatible motion guide)");
         return 1;
     } catch (const std::exception& e) {
-        b.failed = true;
-        setStatus(e.what());
-        return 0;
+        std::snprintf(b.failure.data(),b.failure.size(),"%s",e.what());
+        return decline(b.failure.data());
     } catch (...) {
-        b.failed = true;
-        setStatus("Unknown MochiNR failure");
-        return 0;
+        std::snprintf(b.failure.data(),b.failure.size(),"Unknown MochiNR failure");
+        return decline(b.failure.data());
     }
 }
 

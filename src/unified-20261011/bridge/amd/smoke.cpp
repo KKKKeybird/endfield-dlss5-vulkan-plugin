@@ -120,7 +120,9 @@ int main(int argc,char** argv) {
                 api->getStatus(status,sizeof(status));
                 std::printf("%ux%u frame %llu recorded=%u: %s\n",width,height,
                             (unsigned long long)frameId,recorded,status);
-                if (settings.compareOriginal ? recorded != 0 : (!recorded || (present && !output.hudlessColor)))
+                const bool render = stage == ENDFIELD_AMD_RENDER;
+                if (settings.compareOriginal ? recorded != 0 :
+                    (!recorded || (present && !output.hudlessColor) || (render && !output.renderColor)))
                     throw std::runtime_error(status);
                 const std::string_view mode(status);
                 if (present && missingGuides && mode.find("no compatible motion guide") == std::string_view::npos)
@@ -129,6 +131,14 @@ int main(int argc,char** argv) {
                     throw std::runtime_error("MochiNR did not recover temporal guidance");
                 std::vector<uint8_t> result(original.size());
                 vk.download(real,result.data(),result.size());
+                if (render && recorded) {
+                    if (result != input)
+                        throw std::runtime_error("Render changed the original FSR input");
+                    auto enhanced = real;
+                    enhanced.handle = output.renderColor;
+                    enhanced.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    vk.download(enhanced,result.data(),result.size());
+                }
                 const bool expectedEdit = (!present || !differentScene) && !settings.compareOriginal;
                 if ((result != input) != expectedEdit || (present && result[(2*width+2)*4] != 255))
                     throw std::runtime_error("NR output or HUD mask mismatch");
