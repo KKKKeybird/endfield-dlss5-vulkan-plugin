@@ -54,7 +54,7 @@ int main(int argc,char** argv) {
                 clean[i*4+2] = 113; clean[i*4+3] = 255;
             }
             auto original = clean;
-            for (uint32_t x=0; x<8; ++x) original[(width+1+x)*4] = 255;
+            for (uint32_t x=0; x<8; ++x) original[(2*width+2+x)*4] = 255;
             vk.upload(hudless,clean.data(),clean.size());
             vk.upload(real,original.data(),original.size());
             for (uint64_t frameId=1; frameId<6; ++frameId) {
@@ -73,7 +73,7 @@ int main(int argc,char** argv) {
                     frame.commandBuffer = cmd; frame.realColor = real.handle; frame.realLayout = real.layout;
                     frame.hudlessColor = hudless.handle; frame.hudlessLayout = hudless.layout;
                     frame.format = fmt; frame.extent = extent;
-                    frame.region = {{0,0},{width,height-4}};
+                    frame.region = {{1,1},{width-2,height-4}};
                     frame.motion = motion.handle; frame.motionLayout = motion.layout;
                     frame.motionFormat = motion.format;
                     frame.motionOffset = {2,3};
@@ -98,9 +98,17 @@ int main(int argc,char** argv) {
                 std::vector<uint8_t> result(original.size());
                 vk.download(real,result.data(),result.size());
                 const bool expectedEdit = !differentScene && !settings.compareOriginal;
-                if ((result != input) != expectedEdit || result[(width+1)*4] != 255 ||
-                    !std::equal(result.end()-4*width,result.end(),input.end()-4*width))
+                if ((result != input) != expectedEdit || result[(2*width+2)*4] != 255)
                     throw std::runtime_error("NR output or HUD mask mismatch");
+                for (uint32_t y=0; y<height; ++y) {
+                    for (uint32_t x=0; x<width; ++x) {
+                        if (x != 0 && x != width-1 && y != 0 && y < height-3)
+                            continue;
+                        const size_t pixel = (size_t(y)*width+x)*4;
+                        if (!std::equal(result.data()+pixel,result.data()+pixel+4,input.data()+pixel))
+                            throw std::runtime_error("NR edited outside the scene rectangle");
+                    }
+                }
             }
             api->destroy(bridge);
             vk.destroy(motion);
