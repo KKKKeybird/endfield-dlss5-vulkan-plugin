@@ -1,8 +1,27 @@
 diff --git a/OptiScaler/framegen/IFGFeature_Vk.cpp b/OptiScaler/framegen/IFGFeature_Vk.cpp
-index 667d74ab..a8030e7f 100644
+index 667d74ab..bb60da1d 100644
 --- a/OptiScaler/framegen/IFGFeature_Vk.cpp
 +++ b/OptiScaler/framegen/IFGFeature_Vk.cpp
-@@ -383,6 +383,7 @@ bool IFGFeature_Vk::CopyImage(VkCommandBuffer cmdBuffer, VkFGResource& resource,
+@@ -120,6 +120,8 @@ void IFGFeature_Vk::PrepareDevice(VkPhysicalDevice physicalDevice, VkDeviceCreat
+
+         for (uint32_t family = 0; family < familyCount; family++)
+         {
++            if (queue.sameFamilyAsGame && family != _gameQueueFamily)
++                continue;
+             auto familyCaps = caps(families[family].queueFlags);
+
+             if ((familyCaps & queue.flags) != queue.flags || used[family] + needed > families[family].queueCount)
+@@ -152,7 +154,8 @@ void IFGFeature_Vk::PrepareDevice(VkPhysicalDevice physicalDevice, VkDeviceCreat
+             groupEnd = q + 1;
+
+             while (groupEnd < _extraQueues.size() && _extraQueues[groupEnd].flags == queue.flags &&
+-                   _extraQueues[groupEnd].present == queue.present)
++                   _extraQueues[groupEnd].present == queue.present &&
++                   _extraQueues[groupEnd].sameFamilyAsGame == queue.sameFamilyAsGame)
+             {
+                 groupEnd++;
+             }
+@@ -383,6 +386,7 @@ bool IFGFeature_Vk::CopyImage(VkCommandBuffer cmdBuffer, VkFGResource& resource,
      resource.view = copy.view;
      resource.format = copy.format;
      resource.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -11,7 +30,7 @@ index 667d74ab..a8030e7f 100644
      return true;
  }
 diff --git a/OptiScaler/framegen/IFGFeature_Vk.h b/OptiScaler/framegen/IFGFeature_Vk.h
-index 3d53f80b..c661ec86 100644
+index 3d53f80b..9f7363b9 100644
 --- a/OptiScaler/framegen/IFGFeature_Vk.h
 +++ b/OptiScaler/framegen/IFGFeature_Vk.h
 @@ -14,13 +14,16 @@ struct VkFGResource
@@ -31,11 +50,19 @@ index 3d53f80b..c661ec86 100644
  };
 
  class IFGFeature_Vk : public virtual IFGFeature
+@@ -62,6 +65,7 @@ class IFGFeature_Vk : public virtual IFGFeature
+         uint32_t family = UINT32_MAX;
+         uint32_t index = 0;
+         VkQueue queue = VK_NULL_HANDLE;
++        bool sameFamilyAsGame = false;
+     };
+
+     std::vector<ExtraQueue> _extraQueues;
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..e4e1cae1 100644
+index d1e49c0f..a10d93ab 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-@@ -2,11 +2,104 @@
+@@ -2,11 +2,120 @@
  #include "FSRFG_Vk.h"
 
  #include <State.h>
@@ -137,10 +164,39 @@ index d1e49c0f..e4e1cae1 100644
 +    }
 +}
 +
++std::optional<EndfieldAmdHost> FSRFG_Vk::AmdUpscalerHost(VkDevice device, uint32_t family) const
++{
++    if (device != _device || family != _gameQueueFamily || _extraQueues.size() <= NrUploadQueue ||
++        _extraQueues[NrUploadQueue].queue == VK_NULL_HANDLE ||
++        _amdHost.instance == VK_NULL_HANDLE)
++        return std::nullopt;
++    auto host = _amdHost;
++    host.device = device;
++    host.physicalDevice = _physicalDevice;
++    host.queue = _extraQueues[NrUploadQueue].queue;
++    host.queueFamily = _extraQueues[NrUploadQueue].family;
++    if (host.queueFamily != family)
++        return std::nullopt;
++    return host;
++}
++
  static void fgLogCallback(uint32_t type, const wchar_t* message)
  {
      auto message_str = wstring_to_string(std::wstring(message));
-@@ -268,6 +361,27 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -164,6 +273,12 @@ FSRFG_Vk::FSRFG_Vk() : IFGFeature_Vk(), IFGFeature()
+     _extraQueues.resize(3);
+     _extraQueues[PresentQueue].present = true;
+     _extraQueues[AsyncComputeQueue].flags = VK_QUEUE_COMPUTE_BIT;
++    if (AmdBridgeRequested())
++    {
++        _extraQueues.resize(NrUploadQueue + 1);
++        _extraQueues[NrUploadQueue].flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
++        _extraQueues[NrUploadQueue].sameFamilyAsGame = true;
++    }
+ }
+
+ FSRFG_Vk::~FSRFG_Vk() { Shutdown(); }
+@@ -268,6 +383,27 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      LOG_INFO("Using {} FG swapchain from {}", UsesDriver() ? "driver" : "SDK",
               Util::ModulePath(_ffxSwapchain->dll).filename().string());
 
@@ -168,7 +224,7 @@ index d1e49c0f..e4e1cae1 100644
      ffxCreateContextDescFrameGenerationSwapChainVersionVKV2 swapchainVersion {};
      swapchainVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VERSION_VK_V2;
      swapchainVersion.version = FFX_FGSWAPCHAIN_VERSION_VK_V2;
-@@ -306,6 +420,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -306,6 +442,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      }
 
      auto result = _ffxSwapchain->CreateContext(&_swapChainContext, &desc.header, nullptr);
@@ -184,7 +240,7 @@ index d1e49c0f..e4e1cae1 100644
      LOG_INFO("Swapchain context creation result: {}", FfxApiProxy::ReturnCodeToString(result));
 
      if (result != FFX_API_RETURN_OK)
-@@ -323,6 +446,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
+@@ -323,6 +468,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      _swapchainAllocator = pAllocator;
      _swapchainFormat = pCreateInfo->imageFormat;
      _swapchainExtent = pCreateInfo->imageExtent;
@@ -192,7 +248,7 @@ index d1e49c0f..e4e1cae1 100644
      *pSwapchain = _swapchain;
 
      return true;
-@@ -384,7 +508,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
+@@ -384,7 +530,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
          else
          {
              _fgFramePresentId++;
@@ -201,7 +257,7 @@ index d1e49c0f..e4e1cae1 100644
          }
      }
 
-@@ -421,7 +545,25 @@ void FSRFG_Vk::ReleaseSwapchainContext()
+@@ -421,7 +567,25 @@ void FSRFG_Vk::ReleaseSwapchainContext()
  {
      OwnedLockGuard lock(Mutex, 1);
 
@@ -227,7 +283,7 @@ index d1e49c0f..e4e1cae1 100644
 
      if (_swapChainContext != nullptr)
      {
-@@ -573,6 +715,9 @@ void FSRFG_Vk::CreateContext()
+@@ -573,6 +737,9 @@ void FSRFG_Vk::CreateContext()
          override.versionId = state.ffxFGVersionIds[index];
          _version.parse_version(state.ffxFGVersionNames[index]);
 
@@ -237,7 +293,7 @@ index d1e49c0f..e4e1cae1 100644
          override.header.pNext = createFg.header.pNext;
          createFg.header.pNext = &override.header;
      }
-@@ -591,7 +736,8 @@ void FSRFG_Vk::CreateContext()
+@@ -591,7 +758,8 @@ void FSRFG_Vk::CreateContext()
          result = _ffx->CreateContext(&_fgContext, &createFg.header, nullptr);
      }
 
@@ -247,7 +303,7 @@ index d1e49c0f..e4e1cae1 100644
 
      _contextFlags = flags;
      _isActive = result == FFX_API_RETURN_OK;
-@@ -658,8 +804,16 @@ void FSRFG_Vk::QueryVersions()
+@@ -658,8 +826,16 @@ void FSRFG_Vk::QueryVersions()
 
      void* deviceContext = _device != VK_NULL_HANDLE ? &backendDesc.vkDevice : nullptr;
 
@@ -266,7 +322,7 @@ index d1e49c0f..e4e1cae1 100644
 
      auto config = Config::Instance();
 
-@@ -718,6 +872,7 @@ void FSRFG_Vk::Activate()
+@@ -718,6 +894,7 @@ void FSRFG_Vk::Activate()
      {
          _isActive = true;
          _lastDispatchedFrame = 0;
@@ -274,7 +330,7 @@ index d1e49c0f..e4e1cae1 100644
      }
  }
 
-@@ -727,7 +882,10 @@ void FSRFG_Vk::Deactivate()
+@@ -727,7 +904,10 @@ void FSRFG_Vk::Deactivate()
          return;
 
      if (_fgContext == nullptr || ConfigureEnabled(false) == FFX_API_RETURN_OK)
@@ -285,7 +341,7 @@ index d1e49c0f..e4e1cae1 100644
  }
 
  void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
-@@ -795,13 +953,214 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +975,214 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
 
@@ -501,7 +557,7 @@ index d1e49c0f..e4e1cae1 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1244,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -885,7 +1266,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      _hudlessInCopy[fIndex] = false;
 
@@ -511,7 +567,7 @@ index d1e49c0f..e4e1cae1 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1281,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1303,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
 
@@ -552,7 +608,7 @@ index d1e49c0f..e4e1cae1 100644
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1325,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1347,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -568,7 +624,7 @@ index d1e49c0f..e4e1cae1 100644
 
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1381,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1403,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
 
@@ -583,7 +639,7 @@ index d1e49c0f..e4e1cae1 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
 
-@@ -1001,10 +1411,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1433,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -608,7 +664,7 @@ index d1e49c0f..e4e1cae1 100644
      UiUnblendSubmitted(fIndex, unblended);
 
      return _preparedSemaphore[fIndex];
-@@ -1038,11 +1462,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1038,11 +1484,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
      {
          LOG_WARN("Cancel dispatch, frameID: {}", params->frameID);
          params->numGeneratedFrames = 0;
@@ -639,7 +695,7 @@ index d1e49c0f..e4e1cae1 100644
 
  void FSRFG_Vk::DispatchHudShaders(ffxDispatchDescFrameGeneration* params)
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.h b/OptiScaler/framegen/ffx/FSRFG_Vk.h
-index 209c299c..60003441 100644
+index 209c299c..22fea6e3 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.h
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.h
 @@ -4,6 +4,7 @@
@@ -650,11 +706,20 @@ index 209c299c..60003441 100644
 
  // FSR 3.1 FG from the FFX SDK 1.1.4, the last one with Vulkan support,
  // or ML FG (FSR 4) with its swapchain from the AMD Vulkan driver
-@@ -64,6 +65,25 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -15,6 +16,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+         PresentQueue,
+         ImageAcquireQueue,
+         AsyncComputeQueue,
++        NrUploadQueue,
+     };
+
+     ffxContext _swapChainContext = nullptr;
+@@ -64,6 +66,26 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
 
      // Signaled by the prepare after the game's present semaphores, the present waits for it
      VkSemaphore _preparedSemaphore[BUFFER_COUNT] {};
 +    EndfieldAmdHost _amdHost {};
++    mutable std::mutex _amdUploadMutex;
 +    const EndfieldAmdBridgeApi* _amdBridge = nullptr;
 +    void* _amdSession = nullptr;
 +    uint64_t _amdSwapchainGeneration = 0;
@@ -676,7 +741,7 @@ index 209c299c..60003441 100644
 
      void CreateContext();
      void QueryVersions();
-@@ -73,7 +93,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -73,7 +95,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
      ffxReturnCode_t ConfigureEnabled(bool enabled);
      void ConfigureFramePaceTuning();
 
@@ -685,11 +750,13 @@ index 209c299c..60003441 100644
      ffxReturnCode_t DispatchCallback(ffxDispatchDescFrameGeneration* params);
      void DispatchHudShaders(ffxDispatchDescFrameGeneration* params);
      VkImageView PresentView(VkImage image);
-@@ -87,6 +107,8 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -87,6 +109,10 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
      feature_version Version() override final { return _version; }
 
      bool Present() override final;
 +    static bool AmdBridgeRequested();
++    std::optional<EndfieldAmdHost> AmdUpscalerHost(VkDevice device, uint32_t family) const;
++    std::unique_lock<std::mutex> LockAmdUploadQueue() const { return std::unique_lock(_amdUploadMutex); }
 +    void SetAmdDeviceFeatures(VkInstance instance, const VkDeviceCreateInfo& info);
      void Activate() override final;
      void Deactivate() override final;
@@ -731,7 +798,7 @@ index ea9208cc..6a1d2d75 100644
 
      if (result == VK_SUCCESS && Config::Instance()->OverlayMenu.value_or_default())
 diff --git a/OptiScaler/hudfix/Hudfix_Vk.cpp b/OptiScaler/hudfix/Hudfix_Vk.cpp
-index 9bae2a71..5e20fa4f 100644
+index 9bae2a71..8456a23e 100644
 --- a/OptiScaler/hudfix/Hudfix_Vk.cpp
 +++ b/OptiScaler/hudfix/Hudfix_Vk.cpp
 @@ -20,6 +20,8 @@ struct ImageInfo
@@ -743,15 +810,45 @@ index 9bae2a71..5e20fa4f 100644
  };
 
  struct AttachmentOps
-@@ -106,6 +108,7 @@ static int _candidateCount = 0;
+@@ -106,6 +108,24 @@ static int _candidateCount = 0;
 
  static std::shared_mutex _trackMutex;
  static ankerl::unordered_dense::map<VkImage, ImageInfo> _images;
 +static std::atomic_bool _trackImageUsage = false;
++struct TrackedCommandBuffer
++{
++    VkDevice device;
++    VkCommandPool pool;
++    uint32_t family;
++    uint64_t recording = 0;
++    bool oneTimeSubmit = false;
++};
++struct TrackedCommandPool
++{
++    VkDevice device;
++    uint32_t family;
++};
++static std::shared_mutex _recordingMutex;
++static ankerl::unordered_dense::map<VkCommandPool, TrackedCommandPool> _commandPools;
++static ankerl::unordered_dense::map<VkCommandBuffer, TrackedCommandBuffer> _commandBuffers;
++static uint64_t _nextRecording = 0;
  static ankerl::unordered_dense::map<VkImageView, VkImage> _views;
  static ankerl::unordered_dense::map<VkFramebuffer, std::vector<VkImage>> _framebuffers;
  static ankerl::unordered_dense::map<VkRenderPass, std::vector<AttachmentOps>> _renderPasses;
-@@ -291,6 +294,20 @@ void Hudfix_Vk::AddSwapchainImages(const VkImage* images, uint32_t count)
+@@ -152,6 +172,12 @@ static PFN_vkDestroyDescriptorUpdateTemplate o_DestroyDescriptorUpdateTemplateKH
+ static PFN_vkUpdateDescriptorSetWithTemplate o_UpdateDescriptorSetWithTemplate = nullptr;
+ static PFN_vkUpdateDescriptorSetWithTemplate o_UpdateDescriptorSetWithTemplateKHR = nullptr;
+ static PFN_vkBeginCommandBuffer o_BeginCommandBuffer = nullptr;
++static PFN_vkCreateCommandPool o_CreateCommandPool = nullptr;
++static PFN_vkDestroyCommandPool o_DestroyCommandPool = nullptr;
++static PFN_vkAllocateCommandBuffers o_AllocateCommandBuffers = nullptr;
++static PFN_vkFreeCommandBuffers o_FreeCommandBuffers = nullptr;
++static PFN_vkResetCommandPool o_ResetCommandPool = nullptr;
++static PFN_vkResetCommandBuffer o_ResetCommandBuffer = nullptr;
+ static PFN_vkCmdBindDescriptorSets o_CmdBindDescriptorSets = nullptr;
+ static PFN_vkCmdPushDescriptorSet o_CmdPushDescriptorSet = nullptr;
+ static PFN_vkCmdPushDescriptorSet o_CmdPushDescriptorSetKHR = nullptr;
+@@ -291,6 +317,41 @@ void Hudfix_Vk::AddSwapchainImages(const VkImage* images, uint32_t count)
          _images[images[i]] = { fg->SwapchainFormat(), fg->SwapchainExtent(), true };
  }
 
@@ -762,17 +859,38 @@ index 9bae2a71..5e20fa4f 100644
 +    return entry != _images.end() && entry->second.device == device ? entry->second.usage : 0;
 +}
 +
++Hudfix_Vk::Recording Hudfix_Vk::GetRecording(VkDevice device, VkCommandBuffer cmd)
++{
++    std::shared_lock lock(_recordingMutex);
++    const auto entry = _commandBuffers.find(cmd);
++    if (entry == _commandBuffers.end() || entry->second.device != device)
++        return {};
++    return { entry->second.recording, entry->second.family, entry->second.oneTimeSubmit };
++}
++
++bool Hudfix_Vk::RecordingRetired(VkDevice device, VkCommandBuffer cmd, uint64_t id)
++{
++    // Vulkan requires submitted work to leave the pending state before a reset, re-begin or free.
++    return id != 0 && GetRecording(device, cmd).id != id;
++}
++
 +void Hudfix_Vk::ForgetDevice(VkDevice device)
 +{
++    if (!_trackImageUsage)
++        return;
++    {
++        std::unique_lock lock(_recordingMutex);
++        std::erase_if(_commandBuffers, [device](const auto& entry) { return entry.second.device == device; });
++        std::erase_if(_commandPools, [device](const auto& entry) { return entry.second.device == device; });
++    }
 +    std::unique_lock lock(_trackMutex);
-+    if (_trackImageUsage)
-+        std::erase_if(_images, [device](const auto& entry) { return entry.second.device == device; });
++    std::erase_if(_images, [device](const auto& entry) { return entry.second.device == device; });
 +}
 +
  static void CheckTrackedImage(VkCommandBuffer cmdBuffer, VkImage image, VkImageLayout layout)
  {
      ImageInfo info;
-@@ -714,10 +731,12 @@ static VkResult hkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateI
+@@ -714,10 +775,12 @@ static VkResult hkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateI
      const VkImageUsageFlags candidateUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
 
      if (result == VK_SUCCESS && pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
@@ -787,7 +905,110 @@ index 9bae2a71..5e20fa4f 100644
      }
 
      return result;
-@@ -1080,13 +1099,17 @@ VALIDATE_MEMBER_HOOK(hkCmdDispatchBase<o_CmdDispatchBase>, PFN_vkCmdDispatchBase
+@@ -987,7 +1050,101 @@ static VkResult hkBeginCommandBuffer(VkCommandBuffer commandBuffer, const VkComm
+     if (auto bindings = FindComputeBindings(commandBuffer, false))
+         *bindings = {};
+
+-    return o_BeginCommandBuffer(commandBuffer, pBeginInfo);
++    const auto result = o_BeginCommandBuffer(commandBuffer, pBeginInfo);
++    if (result == VK_SUCCESS && _trackImageUsage)
++    {
++        std::unique_lock lock(_recordingMutex);
++        if (auto entry = _commandBuffers.find(commandBuffer); entry != _commandBuffers.end())
++        {
++            entry->second.recording = ++_nextRecording;
++            entry->second.oneTimeSubmit = (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
++        }
++    }
++    return result;
++}
++
++VALIDATE_HOOK(hkCreateCommandPool, PFN_vkCreateCommandPool)
++static VkResult hkCreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* info,
++                                    const VkAllocationCallbacks* allocator, VkCommandPool* pool)
++{
++    const auto result = o_CreateCommandPool(device, info, allocator, pool);
++    if (result == VK_SUCCESS && !(info->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT))
++    {
++        std::unique_lock lock(_recordingMutex);
++        _commandPools.insert_or_assign(*pool, TrackedCommandPool { device, info->queueFamilyIndex });
++    }
++    return result;
++}
++
++VALIDATE_HOOK(hkDestroyCommandPool, PFN_vkDestroyCommandPool)
++static void hkDestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* allocator)
++{
++    {
++        std::unique_lock lock(_recordingMutex);
++        if (auto entry = _commandPools.find(pool); entry != _commandPools.end() && entry->second.device == device)
++            _commandPools.erase(entry);
++        std::erase_if(_commandBuffers, [device, pool](const auto& entry)
++                     { return entry.second.device == device && entry.second.pool == pool; });
++    }
++    o_DestroyCommandPool(device, pool, allocator);
++}
++
++VALIDATE_HOOK(hkAllocateCommandBuffers, PFN_vkAllocateCommandBuffers)
++static VkResult hkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* info,
++                                         VkCommandBuffer* buffers)
++{
++    const auto result = o_AllocateCommandBuffers(device, info, buffers);
++    if (result == VK_SUCCESS && info->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
++    {
++        std::unique_lock lock(_recordingMutex);
++        if (auto pool = _commandPools.find(info->commandPool); pool != _commandPools.end() &&
++            pool->second.device == device)
++            for (uint32_t i = 0; i < info->commandBufferCount; ++i)
++                _commandBuffers.insert_or_assign(buffers[i], TrackedCommandBuffer {
++                    device, info->commandPool, pool->second.family });
++    }
++    return result;
++}
++
++VALIDATE_HOOK(hkFreeCommandBuffers, PFN_vkFreeCommandBuffers)
++static void hkFreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t count,
++                                 const VkCommandBuffer* buffers)
++{
++    {
++        std::unique_lock lock(_recordingMutex);
++        for (uint32_t i = 0; i < count; ++i)
++            if (auto entry = _commandBuffers.find(buffers[i]); entry != _commandBuffers.end() &&
++                entry->second.device == device && entry->second.pool == pool)
++                _commandBuffers.erase(entry);
++    }
++    o_FreeCommandBuffers(device, pool, count, buffers);
++}
++
++VALIDATE_HOOK(hkResetCommandPool, PFN_vkResetCommandPool)
++static VkResult hkResetCommandPool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
++{
++    const auto result = o_ResetCommandPool(device, pool, flags);
++    if (result == VK_SUCCESS)
++    {
++        std::unique_lock lock(_recordingMutex);
++        for (auto& [cmd, info] : _commandBuffers)
++            if (info.device == device && info.pool == pool)
++                info.recording = 0;
++    }
++    return result;
++}
++
++VALIDATE_HOOK(hkResetCommandBuffer, PFN_vkResetCommandBuffer)
++static VkResult hkResetCommandBuffer(VkCommandBuffer cmd, VkCommandBufferResetFlags flags)
++{
++    const auto result = o_ResetCommandBuffer(cmd, flags);
++    if (result == VK_SUCCESS)
++    {
++        std::unique_lock lock(_recordingMutex);
++        if (auto entry = _commandBuffers.find(cmd); entry != _commandBuffers.end())
++            entry->second.recording = 0;
++    }
++    return result;
+ }
+
+ VALIDATE_HOOK(hkCmdBindDescriptorSets, PFN_vkCmdBindDescriptorSets)
+@@ -1080,13 +1237,17 @@ VALIDATE_MEMBER_HOOK(hkCmdDispatchBase<o_CmdDispatchBase>, PFN_vkCmdDispatchBase
 
  #pragma endregion
 
@@ -808,7 +1029,23 @@ index 9bae2a71..5e20fa4f 100644
          return;
 
      LOG_FUNC();
-@@ -1172,50 +1195,53 @@ void Hudfix_Vk::HookDevice(VkDevice device)
+@@ -1146,6 +1307,15 @@ void Hudfix_Vk::HookDevice(VkDevice device)
+     o_UpdateDescriptorSetWithTemplateKHR =
+         getAlias("vkUpdateDescriptorSetWithTemplateKHR", o_UpdateDescriptorSetWithTemplate);
+     o_BeginCommandBuffer = (PFN_vkBeginCommandBuffer) get("vkBeginCommandBuffer");
++    if (trackImageUsage)
++    {
++        o_CreateCommandPool = (PFN_vkCreateCommandPool) get("vkCreateCommandPool");
++        o_DestroyCommandPool = (PFN_vkDestroyCommandPool) get("vkDestroyCommandPool");
++        o_AllocateCommandBuffers = (PFN_vkAllocateCommandBuffers) get("vkAllocateCommandBuffers");
++        o_FreeCommandBuffers = (PFN_vkFreeCommandBuffers) get("vkFreeCommandBuffers");
++        o_ResetCommandPool = (PFN_vkResetCommandPool) get("vkResetCommandPool");
++        o_ResetCommandBuffer = (PFN_vkResetCommandBuffer) get("vkResetCommandBuffer");
++    }
+     o_CmdBindDescriptorSets = (PFN_vkCmdBindDescriptorSets) get("vkCmdBindDescriptorSets");
+     o_CmdPushDescriptorSet = (PFN_vkCmdPushDescriptorSet) get("vkCmdPushDescriptorSet");
+     o_CmdPushDescriptorSetKHR = getAlias("vkCmdPushDescriptorSetKHR", o_CmdPushDescriptorSet);
+@@ -1172,50 +1342,59 @@ void Hudfix_Vk::HookDevice(VkDevice device)
 
      attach("vkCreateImage", o_CreateImage, hkCreateImage);
      attach("vkDestroyImage", o_DestroyImage, hkDestroyImage);
@@ -844,7 +1081,7 @@ index 9bae2a71..5e20fa4f 100644
 -           hkUpdateDescriptorSetWithTemplate<o_UpdateDescriptorSetWithTemplate>);
 -    attach("vkUpdateDescriptorSetWithTemplateKHR", o_UpdateDescriptorSetWithTemplateKHR,
 -           hkUpdateDescriptorSetWithTemplate<o_UpdateDescriptorSetWithTemplateKHR>);
--    attach("vkBeginCommandBuffer", o_BeginCommandBuffer, hkBeginCommandBuffer);
+     attach("vkBeginCommandBuffer", o_BeginCommandBuffer, hkBeginCommandBuffer);
 -    attach("vkCmdBindDescriptorSets", o_CmdBindDescriptorSets, hkCmdBindDescriptorSets);
 -    attach("vkCmdPushDescriptorSet", o_CmdPushDescriptorSet, hkCmdPushDescriptorSet<o_CmdPushDescriptorSet>);
 -    attach("vkCmdPushDescriptorSetKHR", o_CmdPushDescriptorSetKHR, hkCmdPushDescriptorSet<o_CmdPushDescriptorSetKHR>);
@@ -856,6 +1093,12 @@ index 9bae2a71..5e20fa4f 100644
 -    attach("vkCmdDispatchIndirect", o_CmdDispatchIndirect, hkCmdDispatchIndirect);
 -    attach("vkCmdDispatchBase", o_CmdDispatchBase, hkCmdDispatchBase<o_CmdDispatchBase>);
 -    attach("vkCmdDispatchBaseKHR", o_CmdDispatchBaseKHR, hkCmdDispatchBase<o_CmdDispatchBaseKHR>);
++    attach("vkCreateCommandPool", o_CreateCommandPool, hkCreateCommandPool);
++    attach("vkDestroyCommandPool", o_DestroyCommandPool, hkDestroyCommandPool);
++    attach("vkAllocateCommandBuffers", o_AllocateCommandBuffers, hkAllocateCommandBuffers);
++    attach("vkFreeCommandBuffers", o_FreeCommandBuffers, hkFreeCommandBuffers);
++    attach("vkResetCommandPool", o_ResetCommandPool, hkResetCommandPool);
++    attach("vkResetCommandBuffer", o_ResetCommandBuffer, hkResetCommandBuffer);
 +    if (searchHudless)
 +    {
 +        attach("vkCreateImageView", o_CreateImageView, hkCreateImageView);
@@ -890,7 +1133,6 @@ index 9bae2a71..5e20fa4f 100644
 +               hkUpdateDescriptorSetWithTemplate<o_UpdateDescriptorSetWithTemplate>);
 +        attach("vkUpdateDescriptorSetWithTemplateKHR", o_UpdateDescriptorSetWithTemplateKHR,
 +               hkUpdateDescriptorSetWithTemplate<o_UpdateDescriptorSetWithTemplateKHR>);
-+        attach("vkBeginCommandBuffer", o_BeginCommandBuffer, hkBeginCommandBuffer);
 +        attach("vkCmdBindDescriptorSets", o_CmdBindDescriptorSets, hkCmdBindDescriptorSets);
 +        attach("vkCmdPushDescriptorSet", o_CmdPushDescriptorSet, hkCmdPushDescriptorSet<o_CmdPushDescriptorSet>);
 +        attach("vkCmdPushDescriptorSetKHR", o_CmdPushDescriptorSetKHR, hkCmdPushDescriptorSet<o_CmdPushDescriptorSetKHR>);
@@ -907,16 +1149,24 @@ index 9bae2a71..5e20fa4f 100644
      if (auto result = DetourTransactionCommit(); result != NO_ERROR)
          LOG_ERROR("Failed to hook, error code: {:X}", result);
 diff --git a/OptiScaler/hudfix/Hudfix_Vk.h b/OptiScaler/hudfix/Hudfix_Vk.h
-index 1e49c567..0dec7150 100644
+index 1e49c567..6d4da332 100644
 --- a/OptiScaler/hudfix/Hudfix_Vk.h
 +++ b/OptiScaler/hudfix/Hudfix_Vk.h
-@@ -10,7 +10,9 @@
+@@ -10,7 +10,17 @@
  class Hudfix_Vk
  {
    public:
 -    static void HookDevice(VkDevice device);
 +    static void HookDevice(VkDevice device, bool trackImageUsage = false);
 +    static VkImageUsageFlags ImageUsage(VkDevice device, VkImage image);
++    struct Recording
++    {
++        uint64_t id = 0;
++        uint32_t family = VK_QUEUE_FAMILY_IGNORED;
++        bool oneTimeSubmit = false;
++    };
++    static Recording GetRecording(VkDevice device, VkCommandBuffer cmd);
++    static bool RecordingRetired(VkDevice device, VkCommandBuffer cmd, uint64_t id);
 +    static void ForgetDevice(VkDevice device);
 
      static void UpscaleEnd(VkCommandBuffer cmdBuffer);
@@ -1105,19 +1355,95 @@ index b8caf9f4..5d105f79 100644
          if (HasExtension(newExtensionList, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
              addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-index d3c64489..eb738c0a 100644
+index d3c64489..14d6f4f4 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-@@ -7,6 +7,8 @@
+@@ -7,9 +7,84 @@
  #include "MathUtils.h"
  #include <fsr4/FSR4DriverProviderVk.h>
  #include <fsr4/FSR4Models.h>
 +#include <framegen/ffx/FSRFG_Vk.h>
 +#include <hudfix/Hudfix_Vk.h>
++#include <misc/DeferredRelease.h>
 
  using namespace OptiMath;
 
-@@ -303,7 +305,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
++namespace
++{
++void RetireEndfieldLayer(VkDevice device, VkCommandBuffer cmd, uint64_t recording,
++                        const EndfieldAmdBridgeApi* api, void* context)
++{
++    if (Hudfix_Vk::RecordingRetired(device, cmd, recording) || recording == 0)
++    {
++        api->destroy(context);
++        return;
++    }
++    DeferredRelease::Enqueue([=] { RetireEndfieldLayer(device, cmd, recording, api, context); },
++                             reinterpret_cast<uint64_t>(device));
++}
++}
++
++void FFXFeatureVk::ReleaseEndfieldLayers()
++{
++    for (auto& layer : _endfieldLayers)
++    {
++        if (layer.context != nullptr)
++            RetireEndfieldLayer(Device, layer.command, layer.recording, _endfieldBridge, layer.context);
++        layer = {};
++    }
++}
++
++void FFXFeatureVk::RecordEndfieldLayer(EndfieldLayer& layer, EndfieldAmdFrame& frame,
++                                      const EndfieldAmdSettings& settings)
++{
++    const auto recording = Hudfix_Vk::GetRecording(Device, frame.commandBuffer);
++    if (!recording.id || !recording.oneTimeSubmit ||
++        (layer.recording && !Hudfix_Vk::RecordingRetired(Device, layer.command, layer.recording)))
++    {
++        layer.reset = true;
++        return;
++    }
++
++    const auto* fg = dynamic_cast<const FSRFG_Vk*>(State::Instance().currentVkFG);
++    const auto host = fg ? fg->AmdUpscalerHost(Device, recording.family) : std::nullopt;
++    if (!host)
++    {
++        layer.reset = true;
++        return;
++    }
++
++    if (layer.context && (layer.extent.width != frame.region.extent.width ||
++        layer.extent.height != frame.region.extent.height || layer.format != frame.format ||
++        layer.percent != settings.modelPercent))
++    {
++        _endfieldBridge->destroy(layer.context);
++        layer = {};
++    }
++    if (layer.context == nullptr)
++    {
++        layer.context = _endfieldBridge->create(&*host);
++        if (layer.context == nullptr)
++            return;
++        layer.extent = frame.region.extent;
++        layer.format = frame.format;
++        layer.percent = settings.modelPercent;
++        layer.reset = true;
++    }
++    frame.reset = frame.reset || layer.reset;
++    EndfieldAmdOutput output {};
++    // A failed record may still have emitted private work into the game command buffer.
++    layer.command = frame.commandBuffer;
++    layer.recording = recording.id;
++    auto lock = fg->LockAmdUploadQueue();
++    layer.reset = _endfieldBridge->record(layer.context, &frame, &output) == 0;
++    if (frame.reset && !layer.reset)
++        LOG_INFO("Endfield Vulkan NR {} layer recorded", frame.stage == ENDFIELD_AMD_RENDER ? "Render" : "Upscaled");
++}
++
+ static inline uint32_t ffxApiGetSurfaceFormatVKLocal(VkFormat fmt)
+ {
+     switch (fmt)
+@@ -303,7 +378,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
      auto& upscalerIndex =
          Config::Instance()->FfxUpscalerIndexFor(_customUpscaler != nullptr ? _customUpscaler->name : "");
      _name = "FSR";
@@ -1128,10 +1454,11 @@ index d3c64489..eb738c0a 100644
 
      SetInit(true);
 
-@@ -706,6 +710,26 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -706,6 +783,106 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          }
      }
 
++    EndfieldAmdSettings endfieldSettings {};
 +    if (FSRFG_Vk::AmdBridgeRequested())
 +    {
 +        const auto describeImage = [this](const NVSDK_NGX_Resource_VK* resource)
@@ -1150,23 +1477,140 @@ index d3c64489..eb738c0a 100644
 +            LOG_INFO("Endfield Vulkan NR upscaler resources: {}", inputs);
 +            _lastEndfieldNrInputs = std::move(inputs);
 +        }
++        if (_endfieldBridge == nullptr)
++        {
++            const auto module = GetModuleHandleW(ENDFIELD_AMD_BRIDGE_MODULE);
++            const auto query = module ? reinterpret_cast<PFN_EndfieldAmdBridgeGetApi>(
++                GetProcAddress(module, ENDFIELD_AMD_BRIDGE_EXPORT)) : nullptr;
++            if (query)
++                _endfieldBridge = query(ENDFIELD_AMD_BRIDGE_ABI, sizeof(EndfieldAmdBridgeApi));
++        }
++        if (_endfieldBridge)
++            _endfieldBridge->getSettings(&endfieldSettings);
 +    }
 +
++    const auto recordEndfield = [&](size_t index, EndfieldAmdStage stage, const NVSDK_NGX_Resource_VK* color,
++                                   VkExtent2D area, VkImageLayout layout, bool selected)
++    {
++        auto& layer = _endfieldLayers[index];
++        if (!selected || !endfieldSettings.enabled || endfieldSettings.compareOriginal ||
++            endfieldSettings.intensity == 0.0f || color == nullptr || !area.width || !area.height)
++        {
++            layer.reset = true;
++            return;
++        }
++        const auto& view = color->Resource.ImageViewInfo;
++        constexpr auto transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        const auto usage = Hudfix_Vk::ImageUsage(Device, view.Image);
++        const auto& subresource = view.SubresourceRange;
++        if ((usage & transfer) != transfer || area.width > view.Width || area.height > view.Height ||
++            subresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
++            subresource.baseMipLevel != 0 || subresource.baseArrayLayer != 0)
++        {
++            layer.reset = true;
++            return;
++        }
++        EndfieldAmdFrame frame {};
++        frame.stage = stage;
++        frame.frameId = static_cast<uint64_t>(FrameCount()) + 1;
++        frame.commandBuffer = InCmdBuffer;
++        frame.realColor = view.Image;
++        frame.realLayout = layout;
++        frame.format = view.Format;
++        frame.extent = { view.Width, view.Height };
++        frame.region.extent = area;
++        frame.reset = params.reset;
++        if (paramVelocity != nullptr)
++        {
++            const auto& motion = paramVelocity->Resource.ImageViewInfo;
++            frame.motionUsage = Hudfix_Vk::ImageUsage(Device, motion.Image);
++            if ((frame.motionUsage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
++                motion.Width != 0 && motion.Height != 0 && motion.Image == params.motionVectors.resource)
++            {
++                frame.motion = motion.Image;
++                frame.motionFormat = motion.Format;
++                frame.motionLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++                frame.motionTextureExtent = { motion.Width, motion.Height };
++                frame.motionExtent = LowResMV() ? VkExtent2D{params.renderSize.width, params.renderSize.height}
++                                                 : VkExtent2D{params.upscaleSize.width, params.upscaleSize.height};
++                frame.motionExtent.width = std::min(frame.motionExtent.width, motion.Width);
++                frame.motionExtent.height = std::min(frame.motionExtent.height, motion.Height);
++                frame.motionScaleX = params.motionVectorScale.x / motion.Width;
++                frame.motionScaleY = params.motionVectorScale.y / motion.Height;
++            }
++        }
++        if (paramDepth != nullptr)
++        {
++            const auto& depth = paramDepth->Resource.ImageViewInfo;
++            frame.depthUsage = Hudfix_Vk::ImageUsage(Device, depth.Image);
++            if ((frame.depthUsage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0)
++            {
++                frame.depth = depth.Image;
++                frame.depthFormat = depth.Format;
++                frame.depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++                frame.depthExtent = { std::min(depth.Width, params.renderSize.width),
++                                      std::min(depth.Height, params.renderSize.height) };
++                frame.depthInverted = DepthInverted();
++            }
++        }
++        RecordEndfieldLayer(layer, frame, endfieldSettings);
++    };
++
++    recordEndfield(0, ENDFIELD_AMD_RENDER, paramColor, {params.renderSize.width, params.renderSize.height},
++                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, endfieldSettings.renderPasses != 0);
      LOG_DEBUG("Dispatch!!");
      auto result = _ffx->Dispatch(&_context, &params.header);
 
+@@ -715,5 +892,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+         return false;
+     }
+
++    recordEndfield(1, ENDFIELD_AMD_UPSCALED, paramOutput, {params.upscaleSize.width, params.upscaleSize.height},
++                   VK_IMAGE_LAYOUT_GENERAL, endfieldSettings.upscaledPasses != 0);
+     return true;
+ }
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
-index a7927979..e9a74a06 100644
+index a7927979..31fbbe6a 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
-@@ -26,6 +26,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+@@ -6,6 +6,7 @@
+ #include <proxies/FfxApi_Proxy.h>
+ #include <shaders/velocity_convert/VC_Vk.h>
+ #include <shaders/color_clamp/CC_Vk.h>
++#include <framegen/ffx/endfield-amd-bridge.h>
+
+ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+ {
+@@ -26,6 +27,21 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
 
      // Last logged inputs of the driver provided FSR 4
      std::string _lastFsr4Inputs;
 +    std::string _lastEndfieldNrInputs;
++    struct EndfieldLayer
++    {
++        void* context = nullptr;
++        VkCommandBuffer command = VK_NULL_HANDLE;
++        uint64_t recording = 0;
++        VkExtent2D extent {};
++        VkFormat format = VK_FORMAT_UNDEFINED;
++        uint32_t percent = 0;
++        bool reset = true;
++    };
++    std::array<EndfieldLayer, 2> _endfieldLayers {};
++    const EndfieldAmdBridgeApi* _endfieldBridge = nullptr;
++    void RecordEndfieldLayer(EndfieldLayer& layer, EndfieldAmdFrame& frame, const EndfieldAmdSettings& settings);
++    void ReleaseEndfieldLayers();
 
    protected:
      bool InitFFX(const NVSDK_NGX_Parameter* InParameters);
+@@ -53,6 +69,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+         if (State::Instance().isShuttingDown)
+             return;
+
++        ReleaseEndfieldLayers();
+         if (_context != nullptr && _ffx != nullptr)
+             _ffx->DestroyContext(&_context, NULL);
+     }
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
 index 00000000..0aca399f
