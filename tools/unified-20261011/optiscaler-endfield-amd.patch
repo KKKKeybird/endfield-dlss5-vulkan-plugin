@@ -1653,10 +1653,10 @@ index b8caf9f4..5d105f79 100644
          if (HasExtension(newExtensionList, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
              addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-index d3c64489..d4192206 100644
+index d3c64489..0a2be632 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-@@ -7,9 +7,145 @@
+@@ -7,9 +7,149 @@
  #include "MathUtils.h"
  #include <fsr4/FSR4DriverProviderVk.h>
  #include <fsr4/FSR4Models.h>
@@ -1773,8 +1773,12 @@ index d3c64489..d4192206 100644
 +    // A failed record may still have emitted private work into the game command buffer.
 +    layer.command = frame.commandBuffer;
 +    layer.recording = recording.id;
-+    auto lock = fg->LockAmdUploadQueue();
-+    layer.reset = _endfieldBridge->record(layer.context, &frame, &output) == 0;
++    {
++        auto lock = fg->LockAmdUploadQueue();
++        // Match Present: the Bridge validates the native AMD device before building its pipelines.
++        ScopedSkipSpoofingThread skipSpoofing {};
++        layer.reset = _endfieldBridge->record(layer.context, &frame, &output) == 0;
++    }
 +    vkCmdSetEvent(frame.commandBuffer, layer.completed, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 +    const auto* stageName = frame.stage == ENDFIELD_AMD_RENDER ? "Render" : "Upscaled";
 +    if (layer.reset)
@@ -1802,7 +1806,7 @@ index d3c64489..d4192206 100644
  static inline uint32_t ffxApiGetSurfaceFormatVKLocal(VkFormat fmt)
  {
      switch (fmt)
-@@ -303,7 +439,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+@@ -303,7 +443,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
      auto& upscalerIndex =
          Config::Instance()->FfxUpscalerIndexFor(_customUpscaler != nullptr ? _customUpscaler->name : "");
      _name = "FSR";
@@ -1813,7 +1817,7 @@ index d3c64489..d4192206 100644
 
      SetInit(true);
 
-@@ -706,6 +844,113 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -706,6 +848,113 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          }
      }
 
@@ -1927,7 +1931,7 @@ index d3c64489..d4192206 100644
      LOG_DEBUG("Dispatch!!");
      auto result = _ffx->Dispatch(&_context, &params.header);
 
-@@ -715,5 +960,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -715,5 +964,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          return false;
      }
 
