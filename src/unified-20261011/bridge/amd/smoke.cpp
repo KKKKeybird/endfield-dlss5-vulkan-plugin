@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <string_view>
 #include "../../common/endfield-amd-bridge.h"
 #include "nrvk.hpp"
 #include <windows.h>
@@ -57,9 +58,11 @@ int main(int argc,char** argv) {
             for (uint32_t x=0; x<8; ++x) original[(2*width+2+x)*4] = 255;
             vk.upload(hudless,clean.data(),clean.size());
             vk.upload(real,original.data(),original.size());
-            for (uint64_t frameId=1; frameId<6; ++frameId) {
+            for (uint64_t frameId=1; frameId<=8; ++frameId) {
                 settings.compareOriginal = frameId == 5;
                 const bool differentScene = frameId == 4;
+                const bool missingGuides = frameId == 6;
+                settings.intensity = frameId == 8 ? 0.75f : 1.0f;
                 api->setSettings(&settings);
                 auto input = original;
                 if (differentScene)
@@ -87,6 +90,10 @@ int main(int argc,char** argv) {
                     frame.depthOffset = {2,3};
                     frame.depthExtent = frame.motionExtent;
                     frame.depthUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                    if (missingGuides) {
+                        frame.motion = VK_NULL_HANDLE;
+                        frame.depth = VK_NULL_HANDLE;
+                    }
                     recorded = api->record(bridge,&frame,&output);
                 });
                 char status[1024]{};
@@ -95,6 +102,11 @@ int main(int argc,char** argv) {
                             (unsigned long long)frameId,recorded,status);
                 if (settings.compareOriginal ? recorded != 0 : (!recorded || !output.hudlessColor))
                     throw std::runtime_error(status);
+                const std::string_view mode(status);
+                if (missingGuides && mode.find("no compatible motion guide") == std::string_view::npos)
+                    throw std::runtime_error("MochiNR did not report the guide fallback");
+                if (frameId == 7 && mode.find("motion history") == std::string_view::npos)
+                    throw std::runtime_error("MochiNR did not recover temporal guidance");
                 std::vector<uint8_t> result(original.size());
                 vk.download(real,result.data(),result.size());
                 const bool expectedEdit = !differentScene && !settings.compareOriginal;

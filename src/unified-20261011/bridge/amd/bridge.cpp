@@ -77,7 +77,7 @@ struct Bridge {
     uint64_t generation{};
     uint64_t lastFrame{};
     VkRect2D lastRegion{};
-    bool lastCharacterMask = false;
+    EndfieldAmdSettings lastLook{};
     bool resetHistory = true;
     bool usedTemporal = false;
     bool temporalAvailable = false;
@@ -391,8 +391,12 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         const bool regionChanged = region.offset.x != b.lastRegion.offset.x || region.offset.y != b.lastRegion.offset.y ||
                                    region.extent.width != b.lastRegion.extent.width ||
                                    region.extent.height != b.lastRegion.extent.height;
+        // The original NRIntensity, NRLocalTone, NRLocalStructure and NRAutoMask controls invalidate history.
+        const bool lookChanged = s.intensity != b.lastLook.intensity || s.localTone != b.lastLook.localTone ||
+                                 s.localStructure != b.lastLook.localStructure ||
+                                 s.characterMask != b.lastLook.characterMask;
         stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1 || regionChanged ||
-                           look.auto_mask != b.lastCharacterMask || temporal != b.usedTemporal;
+                           lookChanged || temporal != b.usedTemporal;
         stageFrame.style_grade = b.runtime->style_grade_active();
         stageFrame.style_grade_accel = b.runtime->style_grade_accelerated();
         bool applied = false;
@@ -473,8 +477,11 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         b.usedTemporal = temporal;
         b.lastFrame = frame->frameId;
         b.lastRegion = region;
-        b.lastCharacterMask = look.auto_mask;
-        setStatus(temporal ? "MochiNR recorded before Vulkan FSR-FG (same-frame depth + motion history)"
+        b.lastLook = s;
+        const char* temporalStatus = b.runtime->motion_without_depth()
+            ? "MochiNR recorded before Vulkan FSR-FG (motion history; depth sampling disabled by MochiNR)"
+            : "MochiNR recorded before Vulkan FSR-FG (same-frame depth + motion history)";
+        setStatus(temporal ? temporalStatus
                          : frame->motion ? "MochiNR recorded before Vulkan FSR-FG (Detail Stability active)"
                                 : "MochiNR recorded before Vulkan FSR-FG (no compatible motion guide)");
         return 1;
