@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../common/endfield-amd-bridge.h"
 #include "../common/endfield-amd-look.hpp"
+#include "../common/endfield-amd-hotkey.hpp"
 #include <windows.h>
 #include <imgui.h>
 #include <reshade.hpp>
@@ -109,12 +110,7 @@ void draw(reshade::api::effect_runtime*) {
             changed |= ImGui::SliderFloat(control.label, &(settings.*control.field),
                                           control.minimum, control.maximum, "%.2f");
     }
-    int toggleKey = static_cast<int>(settings.toggleKey);
-    if (ImGui::InputInt("NR toggle key (0 = off, 117 = F6)", &toggleKey) &&
-        (toggleKey == 0 || (toggleKey >= 8 && toggleKey <= 254))) {
-        settings.toggleKey = static_cast<uint32_t>(toggleKey);
-        changed = true;
-    }
+    changed |= endfield::EditToggleHotkey(settings.toggleKey);
     if (!changed) return;
     settings.enabled = enabled;
     settings.compareOriginal = compare;
