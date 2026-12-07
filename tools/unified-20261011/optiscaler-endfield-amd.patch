@@ -32,7 +32,7 @@ index 3d53f80b..c661ec86 100644
  
  class IFGFeature_Vk : public virtual IFGFeature
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..b29679cb 100644
+index d1e49c0f..4a300a88 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,104 @@
@@ -285,7 +285,7 @@ index d1e49c0f..b29679cb 100644
  }
  
  void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
-@@ -795,13 +953,206 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +953,214 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
  
@@ -317,7 +317,7 @@ index d1e49c0f..b29679cb 100644
 +        present->pSwapchains == nullptr || present->pSwapchains[0] != _swapchain || present->pImageIndices == nullptr ||
 +        hudless.format != _swapchainFormat || hudless.imageWidth != _swapchainExtent.width ||
 +        hudless.imageHeight != _swapchainExtent.height ||
-+        hudless.offset.x != 0 || hudless.offset.y != 0)
++        hudless.offset.x < 0 || hudless.offset.y < 0)
 +    {
 +        LOG_TRACE("Endfield AMD NR: rejected FG provider, swapchain or HUD-less extent");
 +        return;
@@ -365,7 +365,24 @@ index d1e49c0f..b29679cb 100644
 +        LOG_WARN("Endfield AMD Bridge skipped: driver could not confirm previous present completion");
 +        return;
 +    }
-+    if (_amdSession != nullptr && _amdModelPercent != settings.modelPercent)
++    const auto rect = config.generationRect;
++    if (rect.left < 0 || rect.top < 0 || rect.width < 0 || rect.height < 0)
++        return;
++    const VkRect2D region = rect.width == 0 && rect.height == 0 ? VkRect2D{{}, _swapchainExtent}
++        : VkRect2D{{rect.left, rect.top}, {static_cast<uint32_t>(rect.width), static_cast<uint32_t>(rect.height)}};
++    if (region.extent.width == 0 || region.extent.height == 0 ||
++        uint64_t(region.offset.x) + region.extent.width > _swapchainExtent.width ||
++        uint64_t(region.offset.y) + region.extent.height > _swapchainExtent.height)
++        return;
++    const bool fullHudless = hudless.offset.x == 0 && hudless.offset.y == 0 &&
++                             hudless.width == _swapchainExtent.width && hudless.height == _swapchainExtent.height;
++    const bool sameHudlessRegion = hudless.offset.x == region.offset.x && hudless.offset.y == region.offset.y &&
++                                   hudless.width == region.extent.width && hudless.height == region.extent.height;
++    if (!fullHudless && !sameHudlessRegion)
++        return;
++
++    if (_amdSession != nullptr && (_amdModelPercent != settings.modelPercent ||
++        _amdSceneExtent.width != region.extent.width || _amdSceneExtent.height != region.extent.height))
 +    {
 +        _amdBridge->destroy(_amdSession);
 +        _amdSession = nullptr;
@@ -382,6 +399,7 @@ index d1e49c0f..b29679cb 100644
 +        if (_amdSession == nullptr)
 +            return;
 +        _amdModelPercent = settings.modelPercent;
++        _amdSceneExtent = region.extent;
 +    }
 +
 +    uint32_t count = 0;
@@ -393,9 +411,6 @@ index d1e49c0f..b29679cb 100644
 +        present->pImageIndices[0] >= count)
 +        return;
 +
-+    const auto rect = config.generationRect;
-+    if (rect.left < 0 || rect.top < 0 || rect.width < 0 || rect.height < 0)
-+        return;
 +    EndfieldAmdFrame frame {};
 +    frame.frameId = config.frameID;
 +    frame.swapchainGeneration = _amdSwapchainGeneration;
@@ -407,10 +422,7 @@ index d1e49c0f..b29679cb 100644
 +    frame.hudlessLayout = hudless.layout;
 +    frame.format = _swapchainFormat;
 +    frame.extent = _swapchainExtent;
-+    frame.region = { { rect.left, rect.top },
-+                     { static_cast<uint32_t>(rect.width), static_cast<uint32_t>(rect.height) } };
-+    if (rect.width == 0 && rect.height == 0)
-+        frame.region = { {}, _swapchainExtent };
++    frame.region = region;
 +    frame.reset = _amdReset || reset;
 +    const auto slot = config.frameID % BUFFER_COUNT;
 +    // A guide grid may occupy a subrect of a larger allocation.
@@ -421,11 +433,7 @@ index d1e49c0f..b29679cb 100644
 +               uint64_t(guide.offset.x) + guide.width <= guide.imageWidth &&
 +               uint64_t(guide.offset.y) + guide.height <= guide.imageHeight;
 +    };
-+    // These guides cover the active scene. A letterboxed scene still needs a cropped colour input.
-+    if (!IsJitteredMVs() &&
-+        frame.region.offset.x == 0 && frame.region.offset.y == 0 &&
-+        frame.region.extent.width == frame.extent.width && frame.region.extent.height == frame.extent.height &&
-+        usableGuide(motion) && (motion.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
++    if (!IsJitteredMVs() && usableGuide(motion) && (motion.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
 +        std::isfinite(_mvScaleX[slot]) && std::isfinite(_mvScaleY[slot]) &&
 +        _mvScaleX[slot] != 0.0f && _mvScaleY[slot] != 0.0f)
 +    {
@@ -493,7 +501,7 @@ index d1e49c0f..b29679cb 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1236,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -885,7 +1244,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      _hudlessInCopy[fIndex] = false;
  
@@ -503,7 +511,7 @@ index d1e49c0f..b29679cb 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1273,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1281,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
  
@@ -544,7 +552,7 @@ index d1e49c0f..b29679cb 100644
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1317,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1325,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -560,7 +568,7 @@ index d1e49c0f..b29679cb 100644
  
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1373,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1381,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
  
@@ -575,7 +583,7 @@ index d1e49c0f..b29679cb 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
  
-@@ -1001,10 +1403,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1411,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -600,7 +608,7 @@ index d1e49c0f..b29679cb 100644
      UiUnblendSubmitted(fIndex, unblended);
  
      return _preparedSemaphore[fIndex];
-@@ -1038,11 +1454,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1038,11 +1462,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
      {
          LOG_WARN("Cancel dispatch, frameID: {}", params->frameID);
          params->numGeneratedFrames = 0;
@@ -631,7 +639,7 @@ index d1e49c0f..b29679cb 100644
  
  void FSRFG_Vk::DispatchHudShaders(ffxDispatchDescFrameGeneration* params)
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.h b/OptiScaler/framegen/ffx/FSRFG_Vk.h
-index 209c299c..dc8c0da3 100644
+index 209c299c..60003441 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.h
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.h
 @@ -4,6 +4,7 @@
@@ -642,7 +650,7 @@ index 209c299c..dc8c0da3 100644
  
  // FSR 3.1 FG from the FFX SDK 1.1.4, the last one with Vulkan support,
  // or ML FG (FSR 4) with its swapchain from the AMD Vulkan driver
-@@ -64,6 +65,24 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -64,6 +65,25 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
  
      // Signaled by the prepare after the game's present semaphores, the present waits for it
      VkSemaphore _preparedSemaphore[BUFFER_COUNT] {};
@@ -651,6 +659,7 @@ index 209c299c..dc8c0da3 100644
 +    void* _amdSession = nullptr;
 +    uint64_t _amdSwapchainGeneration = 0;
 +    uint32_t _amdModelPercent = 0;
++    VkExtent2D _amdSceneExtent {};
 +    bool _amdTransferImages = false;
 +    bool _amdWorkPending = false;
 +    bool _amdReset = true;
@@ -667,7 +676,7 @@ index 209c299c..dc8c0da3 100644
  
      void CreateContext();
      void QueryVersions();
-@@ -73,7 +92,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -73,7 +93,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
      ffxReturnCode_t ConfigureEnabled(bool enabled);
      void ConfigureFramePaceTuning();
  
@@ -676,7 +685,7 @@ index 209c299c..dc8c0da3 100644
      ffxReturnCode_t DispatchCallback(ffxDispatchDescFrameGeneration* params);
      void DispatchHudShaders(ffxDispatchDescFrameGeneration* params);
      VkImageView PresentView(VkImage image);
-@@ -87,6 +106,8 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -87,6 +107,8 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
      feature_version Version() override final { return _version; }
  
      bool Present() override final;

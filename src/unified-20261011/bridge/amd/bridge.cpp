@@ -60,7 +60,7 @@ struct Bridge {
     explicit Bridge(const EndfieldAmdHost& host) : host(host) {}
     ~Bridge() { release(); }
     EndfieldAmdHost host;
-    std::array<Image,5> images{};
+    std::array<Image,7> images{};
     VkBuffer counter{};
     VkDeviceMemory counterMemory{};
     VkDescriptorPool pool{};
@@ -71,6 +71,7 @@ struct Bridge {
     std::unique_ptr<nr::Runtime> runtime;
     std::unique_ptr<nr::renodx::Stage> stage;
     VkExtent2D extent{};
+    VkExtent2D sceneExtent{};
     VkFormat format{};
     uint32_t scale{};
     uint64_t generation{};
@@ -136,20 +137,22 @@ struct Bridge {
 
         for (size_t i=0; i<images.size(); ++i) {
             const bool output = i==4;
+            const bool scene = i>=5;
+            const auto size = scene ? frame.region.extent : frame.extent;
             auto& img = images[i];
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             info.imageType = VK_IMAGE_TYPE_2D;
-            info.format = output ? frame.format : VK_FORMAT_R8G8B8A8_UNORM;
-            info.extent = {frame.extent.width,frame.extent.height,1};
+            info.format = output || scene ? frame.format : VK_FORMAT_R8G8B8A8_UNORM;
+            info.extent = {size.width,size.height,1};
             info.mipLevels = info.arrayLayers = 1;
             info.samples = VK_SAMPLE_COUNT_1_BIT;
-            info.usage = kTransfer | (output ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_STORAGE_BIT);
+            info.usage = kTransfer | (output ? VK_IMAGE_USAGE_SAMPLED_BIT : scene ? 0u : VK_IMAGE_USAGE_STORAGE_BIT);
             check(vkCreateImage(device,&info,nullptr,&img.image));
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(device,img.image,&req);
             img.memory = allocate(req);
             check(vkBindImageMemory(device,img.image,img.memory,0));
-            if (!output) {
+            if (!output && !scene) {
                 VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                 view.image = img.image;
                 view.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -223,7 +226,7 @@ struct Bridge {
         adopted.buffer_device_address = host.bufferDeviceAddress != 0;
         nr::renodx::StageConfig sc{};
         sc.shaders = utf8(folder/"dlssnr-amd"/"shaders"/"renodx");
-        sc.width = frame.extent.width; sc.height = frame.extent.height;
+        sc.width = frame.region.extent.width; sc.height = frame.region.extent.height;
         sc.nr_width = std::max(32u,sc.width*percent/100);
         sc.nr_height = std::max(32u,sc.height*percent/100);
         sc.frame_format = frame.format;
@@ -238,7 +241,7 @@ struct Bridge {
         runtime = std::make_unique<nr::Runtime>(adopted,rc,nr::ControlMaskConfig{},temporal);
         temporalAvailable = temporal.enable;
         stage = std::make_unique<nr::renodx::Stage>(adopted,sc);
-        extent = frame.extent; scale = percent; format = frame.format; generation = frame.swapchainGeneration;
+        extent = frame.extent; sceneExtent = frame.region.extent; scale = percent; format = frame.format; generation = frame.swapchainGeneration;
         resetHistory = true;
     }
 };
@@ -263,8 +266,10 @@ void sync(VkCommandBuffer cmd) {
                          1,&mem,0,nullptr,0,nullptr);
 }
 
-void copy(VkCommandBuffer cmd,VkImage from,VkImageLayout fromLayout,VkImage to,VkImageLayout toLayout,VkExtent2D extent) {
-    VkImageCopy region{{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{},{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{},
+void copy(VkCommandBuffer cmd,VkImage from,VkImageLayout fromLayout,VkImage to,VkImageLayout toLayout,
+          VkExtent2D extent,VkOffset2D fromOffset = {},VkOffset2D toOffset = {}) {
+    VkImageCopy region{{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{fromOffset.x,fromOffset.y,0},
+                       {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{toOffset.x,toOffset.y,0},
                        {extent.width,extent.height,1}};
     vkCmdCopyImage(cmd,from,fromLayout,to,toLayout,1,&region);
 }
@@ -333,7 +338,9 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             b.build(*frame,s.modelPercent);
         }
         if (b.generation != frame->swapchainGeneration || b.scale != s.modelPercent ||
-            b.extent.width != frame->extent.width || b.extent.height != frame->extent.height || b.format != frame->format) {
+            b.extent.width != frame->extent.width || b.extent.height != frame->extent.height ||
+            b.sceneExtent.width != region.extent.width || b.sceneExtent.height != region.extent.height ||
+            b.format != frame->format) {
             setStatus("Waiting for host to retire old Vulkan resources");
             return 0;
         }
@@ -351,6 +358,10 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         if (frame->hudlessLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
             barrier(cmd,clean,frame->hudlessLayout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[1].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
+        copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
+        copy(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.images[5].image,VK_IMAGE_LAYOUT_GENERAL,
+             region.extent,region.offset);
+        sync(cmd);
         if (frame->hudlessLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
             barrier(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,frame->hudlessLayout);
 
@@ -364,8 +375,8 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         look.detail_stability = 0; // Yukikaze Auto, with the original 0.15 whole-edit blend in the RenoDX stage.
         b.stage->set(look);
         nr::renodx::StageFrame stageFrame{};
-        stageFrame.colour = {clean,frame->format,b.extent.width,b.extent.height,frame->hudlessLayout,frame->hudlessLayout};
-        stageFrame.output = {enhanced,frame->format,b.extent.width,b.extent.height};
+        stageFrame.colour = {b.images[5].image,frame->format,region.extent.width,region.extent.height};
+        stageFrame.output = {b.images[6].image,frame->format,region.extent.width,region.extent.height};
         stageFrame.fast_motion_available = false;
         if (frame->motion) {
             stageFrame.motion = {frame->motion,frame->motionFormat,frame->motionExtent.width,frame->motionExtent.height,
@@ -434,7 +445,8 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         }
 
         sync(cmd);
-        copy(cmd,enhanced,VK_IMAGE_LAYOUT_GENERAL,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,b.extent);
+        copy(cmd,b.images[6].image,VK_IMAGE_LAYOUT_GENERAL,b.images[2].image,VK_IMAGE_LAYOUT_GENERAL,
+             region.extent,{},region.offset);
         vkCmdFillBuffer(cmd,b.counter,0,sizeof(uint32_t),0);
         sync(cmd);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,b.pipeline);
