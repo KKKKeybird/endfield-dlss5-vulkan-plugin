@@ -80,6 +80,8 @@ int main(int argc,char** argv) {
                 settings.skinStructure = frameId == 8 ? 0.25f : 0.f;
                 settings.independentSkin = frameId != 8;
                 settings.detailStability = frameId == 8 ? 1u : 0u;
+                settings.adjustLook = frameId == 8;
+                settings.lookStrength = frameId == 8 ? 0.5f : 1.f;
                 api->setSettings(&settings);
                 auto input = original;
                 if (differentScene)

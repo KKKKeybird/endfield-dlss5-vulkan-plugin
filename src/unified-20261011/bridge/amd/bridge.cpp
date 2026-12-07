@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../../common/endfield-amd-bridge.h"
+#include "../../common/endfield-amd-look.hpp"
 #include "nr_renodx.hpp"
 
 #include <windows.h>
@@ -22,7 +23,12 @@ constexpr uint32_t kCinematic = 2;
 constexpr VkImageUsageFlags kTransfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 constexpr VkImageSubresourceRange kRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 std::mutex settingsMutex;
-constexpr EndfieldAmdSettings defaults{0,0,50,2.f,1.5f,2.f,1,kCinematic,0.f,1,0,0,0,1};
+constexpr EndfieldAmdSettings defaults = [] {
+    EndfieldAmdSettings values{0,0,50,2.f,1.5f,2.f,1,kCinematic,0.f,1,0,0,0,1};
+    for (const auto& control : endfield::lookControls)
+        values.*control.field = control.initial;
+    return values;
+}();
 EndfieldAmdSettings settings = defaults;
 constexpr wchar_t kConfigSection[] = L"RenoDX.DLSS5";
 bool settingsLoaded = false;
@@ -116,6 +122,10 @@ void loadSettings() {
         settings.renderPasses = readChoice(path, L"NRRenderPasses", defaults.renderPasses, ENDFIELD_AMD_MAX_PASSES);
         settings.upscaledPasses = readChoice(path, L"NRUpscaledPasses", defaults.upscaledPasses, ENDFIELD_AMD_MAX_PASSES);
         settings.presentPasses = readChoice(path, L"NRPresentPasses", defaults.presentPasses, ENDFIELD_AMD_MAX_PASSES);
+        settings.adjustLook = readChoice(path, L"NRLookMode", defaults.adjustLook, 1);
+        for (const auto& control : endfield::lookControls)
+            settings.*control.field = std::clamp(readSetting(path, control.key, control.initial),
+                                                control.minimum, control.maximum);
     } catch (...) {
         settings = defaults;
     }
@@ -142,7 +152,12 @@ bool saveSettings() noexcept {
              << "NRDetailStability=" << settings.detailStability << "\r\n"
              << "NRRenderPasses=" << settings.renderPasses << "\r\n"
              << "NRUpscaledPasses=" << settings.upscaledPasses << "\r\n"
-             << "NRPresentPasses=" << settings.presentPasses << "\r\n";
+             << "NRPresentPasses=" << settings.presentPasses << "\r\n"
+             << "NRLookMode=" << settings.adjustLook << "\r\n";
+        for (const auto& control : endfield::lookControls) {
+            const std::wstring_view key(control.key);
+            file << std::string(key.begin(), key.end()) << '=' << settings.*control.field << "\r\n";
+        }
         file.close();
         const bool saved = file && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
         if (!saved) DeleteFileW(temp.c_str());
@@ -421,7 +436,7 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
     if (!value) return;
     std::lock_guard lock(settingsMutex);
     loadSettings();
-    const EndfieldAmdSettings next{
+    EndfieldAmdSettings next{
         value->enabled != 0,
         value->compareOriginal != 0,
         resolutionPreset(static_cast<float>(value->modelPercent)),
@@ -436,11 +451,19 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
         std::min(value->renderPasses, ENDFIELD_AMD_MAX_PASSES),
         std::min(value->upscaledPasses, ENDFIELD_AMD_MAX_PASSES),
         std::min(value->presentPasses, ENDFIELD_AMD_MAX_PASSES),
+        value->adjustLook != 0,
     };
+    bool adjusted = next.adjustLook != settings.adjustLook;
+    for (const auto& control : endfield::lookControls) {
+        const float input = value->*control.field;
+        next.*control.field = std::isfinite(input) ? std::clamp(input, control.minimum, control.maximum)
+                                                   : control.initial;
+        adjusted |= next.*control.field != settings.*control.field;
+    }
     const bool changed = next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
         next.renderPasses != settings.renderPasses || next.upscaledPasses != settings.upscaledPasses ||
         next.presentPasses != settings.presentPasses ||
-        !sameLook(next, settings);
+        adjusted || !sameLook(next, settings);
     settings = next;
     if (changed || settingsSaveFailed) settingsSaveFailed = !saveSettings();
 }
@@ -551,6 +574,23 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         look.auto_mask = s.characterMask != 0;
         look.detail_stability = s.detailStability;
         look.passes = passes;
+        look.look_mode = s.adjustLook != 0;
+        look.look_strength = s.lookStrength;
+        look.look_brighten = s.lookBrighten;
+        look.look_darken = s.lookDarken;
+        look.look_max_brighten = s.lookMaxBrighten;
+        look.look_max_darken = s.lookMaxDarken;
+        look.look_colour = s.lookColour;
+        look.look_hue = s.lookHue;
+        look.look_max_colour = s.lookMaxColour;
+        look.look_shadows = s.lookShadows;
+        look.look_midtones = s.lookMidtones;
+        look.look_highlights = s.lookHighlights;
+        look.look_tone = s.lookTone;
+        look.look_detail = s.lookDetail;
+        look.look_detail_radius = s.lookDetailRadius;
+        look.look_halo = s.lookHalo;
+        look.look_halo_bright = s.lookHaloBright;
         b.stage->set(look);
         nr::renodx::StageFrame stageFrame{};
         stageFrame.after_upscale = frame->stage != ENDFIELD_AMD_RENDER;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../common/endfield-amd-bridge.h"
+#include "../common/endfield-amd-look.hpp"
 #include <windows.h>
 #include <imgui.h>
 #include <reshade.hpp>
@@ -76,6 +77,21 @@ void draw(reshade::api::effect_runtime*) {
             character = true;
             changed = true;
         }
+    }
+    if (ImGui::CollapsingHeader("Look adjustments")) {
+        bool adjust = settings.adjustLook != 0;
+        changed |= ImGui::Checkbox("Adjust NR's look", &adjust);
+        settings.adjustLook = adjust;
+        ImGui::BeginDisabled(!adjust);
+        for (const auto& control : endfield::lookControls)
+            changed |= ImGui::SliderFloat(control.label, &(settings.*control.field),
+                                          control.minimum, control.maximum, "%.2f");
+        if (ImGui::Button("Reset look adjustments")) {
+            for (const auto& control : endfield::lookControls)
+                settings.*control.field = control.initial;
+            changed = true;
+        }
+        ImGui::EndDisabled();
     }
     if (!changed) return;
     settings.enabled = enabled;

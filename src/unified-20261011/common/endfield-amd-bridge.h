@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 7u
+#define ENDFIELD_AMD_BRIDGE_ABI 8u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 #define ENDFIELD_AMD_MAX_PASSES 4u
@@ -89,6 +89,23 @@ typedef struct EndfieldAmdSettings {
     uint32_t renderPasses;
     uint32_t upscaledPasses;
     uint32_t presentPasses;
+    uint32_t adjustLook;
+    float lookStrength;
+    float lookBrighten;
+    float lookDarken;
+    float lookMaxBrighten;
+    float lookMaxDarken;
+    float lookColour;
+    float lookHue;
+    float lookMaxColour;
+    float lookShadows;
+    float lookMidtones;
+    float lookHighlights;
+    float lookTone;
+    float lookDetail;
+    float lookDetailRadius;
+    float lookHalo;
+    float lookHaloBright;
 } EndfieldAmdSettings;
 
 typedef struct EndfieldAmdBridgeApi {
