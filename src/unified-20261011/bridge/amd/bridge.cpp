@@ -76,6 +76,8 @@ struct Bridge {
     uint64_t generation{};
     uint64_t lastFrame{};
     bool resetHistory = true;
+    bool usedTemporal = false;
+    bool temporalAvailable = false;
     bool failed = false;
 
     void release() {
@@ -228,7 +230,10 @@ struct Bridge {
         rc.root = utf8(folder); rc.network = 0;
         rc.width = sc.nr_width; rc.height = sc.nr_height;
         rc.colour_format = VK_FORMAT_R16G16B16A16_SFLOAT;
-        runtime = std::make_unique<nr::Runtime>(adopted,rc);
+        nr::TemporalConfig temporal{};
+        temporal.enable = std::filesystem::is_regular_file(folder/"dlssnr-amd"/"shaders"/"temporal"/"temporal_pre_fp32.spv");
+        runtime = std::make_unique<nr::Runtime>(adopted,rc,nr::ControlMaskConfig{},temporal);
+        temporalAvailable = temporal.enable;
         stage = std::make_unique<nr::renodx::Stage>(adopted,sc);
         extent = frame.extent; scale = percent; format = frame.format; generation = frame.swapchainGeneration;
         resetHistory = true;
@@ -366,19 +371,14 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             stageFrame.motion_scale_x = frame->motionScaleX;
             stageFrame.motion_scale_y = frame->motionScaleY;
         }
-        stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1;
+        const bool temporal = b.temporalAvailable && frame->motion && frame->depth;
+        stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1 ||
+                           temporal != b.usedTemporal;
         stageFrame.style_grade = b.runtime->style_grade_active();
         stageFrame.style_grade_accel = b.runtime->style_grade_accelerated();
         bool applied = false;
         const auto count = b.stage->record(cmd,stageFrame,[&](uint32_t,const nr::ColourFrame& proxy,
                                                             const nr::ColourFrame& target,bool reset) {
-            // The runtime's non-temporal path works in place. Preserve the stage's original proxy.
-            barrier(cmd,proxy.image,proxy.before,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            barrier(cmd,target.image,target.before,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            copy(cmd,proxy.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                 {proxy.width,proxy.height});
-            barrier(cmd,proxy.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,proxy.after);
-            barrier(cmd,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,target.before);
             nr::Controls controls{};
             controls.style = static_cast<int>(look.style);
             controls.intensity = look.intensity;
@@ -386,6 +386,28 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             controls.local_structure = look.local_structure;
             controls.skin_structure = look.skin_structure;
             controls.automatic_mask = look.auto_mask;
+            if (temporal) {
+                nr::EngineFrame engine{};
+                engine.colour = proxy;
+                engine.target = target;
+                engine.motion = stageFrame.motion;
+                engine.motion_scale_x = stageFrame.motion_scale_x;
+                engine.motion_scale_y = stageFrame.motion_scale_y;
+                engine.depth = {frame->depth,frame->depthFormat,frame->depthExtent.width,frame->depthExtent.height,
+                                frame->depthLayout,frame->depthLayout};
+                engine.depth.usage = frame->depthUsage;
+                engine.depth_inverted = frame->depthInverted != 0;
+                engine.reset = reset;
+                applied = b.runtime->record_engine(cmd,engine,controls).frame.applied;
+                return;
+            }
+            // The runtime's non-temporal path works in place. Preserve the stage's original proxy.
+            barrier(cmd,proxy.image,proxy.before,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            barrier(cmd,target.image,target.before,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            copy(cmd,proxy.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 {proxy.width,proxy.height});
+            barrier(cmd,proxy.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,proxy.after);
+            barrier(cmd,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,target.before);
             applied = b.runtime->record(cmd,target,controls,reset).applied;
         });
         if (count != 1 || !applied) {
@@ -419,8 +441,10 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         output->hudlessColor = enhanced;
         output->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         b.resetHistory = false;
+        b.usedTemporal = temporal;
         b.lastFrame = frame->frameId;
-        setStatus(frame->motion ? "MochiNR recorded before Vulkan FSR-FG (Detail Stability active)"
+        setStatus(temporal ? "MochiNR recorded before Vulkan FSR-FG (same-frame depth + motion history)"
+                         : frame->motion ? "MochiNR recorded before Vulkan FSR-FG (Detail Stability active)"
                                 : "MochiNR recorded before Vulkan FSR-FG (no compatible motion guide)");
         return 1;
     } catch (const std::exception& e) {

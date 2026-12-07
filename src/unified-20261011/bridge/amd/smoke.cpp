@@ -44,6 +44,9 @@ int main(int argc,char** argv) {
             auto motion = vk.image(width,height,VK_FORMAT_R32G32_SFLOAT,true);
             const std::vector<float> zeroMotion(size_t(width)*height*2);
             vk.upload(motion,zeroMotion.data(),zeroMotion.size()*sizeof(float));
+            auto depth = vk.image(width,height,VK_FORMAT_R32_SFLOAT,true);
+            const std::vector<float> constantDepth(size_t(width)*height,0.5f);
+            vk.upload(depth,constantDepth.data(),constantDepth.size()*sizeof(float));
             std::vector<uint8_t> clean(size_t(width)*height*4);
             for (uint32_t i=0; i<width*height; ++i) {
                 clean[i*4] = static_cast<uint8_t>(32+i%width*128/width);
@@ -75,6 +78,11 @@ int main(int argc,char** argv) {
                     frame.motionFormat = motion.format; frame.motionExtent = extent;
                     frame.motionUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
                     frame.motionScaleX = frame.motionScaleY = 1.0f;
+                    frame.depth = depth.handle;
+                    frame.depthLayout = depth.layout;
+                    frame.depthFormat = depth.format;
+                    frame.depthExtent = extent;
+                    frame.depthUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
                     recorded = api->record(bridge,&frame,&output);
                 });
                 char status[1024]{};
@@ -92,6 +100,7 @@ int main(int argc,char** argv) {
             }
             api->destroy(bridge);
             vk.destroy(motion);
+            vk.destroy(depth);
             vk.destroy(hudless);
             vk.destroy(real);
             bridge = &extent != &extents.back() ? api->create(&host) : nullptr;
