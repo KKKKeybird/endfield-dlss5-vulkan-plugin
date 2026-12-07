@@ -113,9 +113,9 @@ void loadSettings() {
         settings.skinStructure = std::clamp(readSetting(path, L"NRSkinStructure", defaults.skinStructure), -1.f, 1.f);
         settings.independentSkin = readSetting(path, L"NRSkinIndependent", defaults.independentSkin) != 0.f;
         settings.detailStability = readChoice(path, L"NRDetailStability", defaults.detailStability);
-        settings.renderPasses = readChoice(path, L"NRRenderPasses", defaults.renderPasses, 1);
-        settings.upscaledPasses = readChoice(path, L"NRUpscaledPasses", defaults.upscaledPasses, 1);
-        settings.presentPasses = readChoice(path, L"NRPresentPasses", defaults.presentPasses, 1);
+        settings.renderPasses = readChoice(path, L"NRRenderPasses", defaults.renderPasses, ENDFIELD_AMD_MAX_PASSES);
+        settings.upscaledPasses = readChoice(path, L"NRUpscaledPasses", defaults.upscaledPasses, ENDFIELD_AMD_MAX_PASSES);
+        settings.presentPasses = readChoice(path, L"NRPresentPasses", defaults.presentPasses, ENDFIELD_AMD_MAX_PASSES);
     } catch (...) {
         settings = defaults;
     }
@@ -175,7 +175,7 @@ struct Bridge {
     VkDescriptorSet set{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
-    std::unique_ptr<nr::Runtime> runtime;
+    std::vector<std::unique_ptr<nr::Runtime>> runtimes;
     std::unique_ptr<nr::renodx::Stage> stage;
     VkExtent2D extent{};
     VkExtent2D sceneExtent{};
@@ -193,7 +193,7 @@ struct Bridge {
 
     void release() {
         stage.reset();
-        runtime.reset();
+        runtimes.clear();
         const auto device = host.device;
         if (pipeline) vkDestroyPipeline(device,pipeline,nullptr);
         if (layout) vkDestroyPipelineLayout(device,layout,nullptr);
@@ -227,7 +227,7 @@ struct Bridge {
         throw std::runtime_error("No device-local memory");
     }
 
-    void build(const EndfieldAmdFrame& frame, uint32_t percent) {
+    void build(const EndfieldAmdFrame& frame, uint32_t percent, uint32_t passes) {
         const auto device = host.device;
         point = frame.stage;
         const bool present = point == ENDFIELD_AMD_PRESENT;
@@ -252,7 +252,7 @@ struct Bridge {
             image.memory = allocate(requirements);
             check(vkBindImageMemory(device, image.image, image.memory, 0));
         }
-        buildRuntime(frame, percent, folder);
+        buildRuntime(frame, percent, passes, folder);
     }
 
     void buildComposition(const EndfieldAmdFrame& frame, const std::filesystem::path& pluginFolder) {
@@ -351,7 +351,8 @@ struct Bridge {
 
     }
 
-    void buildRuntime(const EndfieldAmdFrame& frame, uint32_t percent, const std::filesystem::path& folder) {
+    void buildRuntime(const EndfieldAmdFrame& frame, uint32_t percent, uint32_t passes,
+                      const std::filesystem::path& folder) {
         nr::HostDevice adopted{};
         adopted.instance = host.instance; adopted.physical = host.physicalDevice;
         adopted.device = host.device; adopted.queue = host.queue; adopted.queue_family = host.queueFamily;
@@ -364,6 +365,7 @@ struct Bridge {
         sc.nr_height = std::max(32u,sc.height*percent/100);
         sc.frame_format = frame.format;
         sc.present = frame.stage == ENDFIELD_AMD_PRESENT ? 1 : 0;
+        sc.settings.passes = passes;
         nr::RuntimeConfig rc{};
         rc.root = utf8(folder); rc.network = 0;
         rc.width = sc.nr_width; rc.height = sc.nr_height;
@@ -371,7 +373,8 @@ struct Bridge {
         rc.motion_point = true; // DLSS samples the engine vector at the colour pixel.
         nr::TemporalConfig temporal{};
         temporal.enable = std::filesystem::is_regular_file(folder/"dlssnr-amd"/"shaders"/"temporal"/"temporal_pre_fp32.spv");
-        runtime = std::make_unique<nr::Runtime>(adopted,rc,nr::ControlMaskConfig{},temporal);
+        for (uint32_t pass = 0; pass < passes; ++pass)
+            runtimes.push_back(std::make_unique<nr::Runtime>(adopted, rc, nr::ControlMaskConfig{}, temporal));
         temporalAvailable = temporal.enable;
         stage = std::make_unique<nr::renodx::Stage>(adopted,sc);
         extent = frame.extent; sceneExtent = frame.region.extent; scale = percent; format = frame.format; generation = frame.swapchainGeneration;
@@ -430,9 +433,9 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
         std::isfinite(value->skinStructure) ? std::clamp(value->skinStructure, -1.f, 1.f) : defaults.skinStructure,
         value->independentSkin != 0,
         value->detailStability <= 2 ? value->detailStability : defaults.detailStability,
-        std::min(value->renderPasses, 1u),
-        std::min(value->upscaledPasses, 1u),
-        std::min(value->presentPasses, 1u),
+        std::min(value->renderPasses, ENDFIELD_AMD_MAX_PASSES),
+        std::min(value->upscaledPasses, ENDFIELD_AMD_MAX_PASSES),
+        std::min(value->presentPasses, ENDFIELD_AMD_MAX_PASSES),
     };
     const bool changed = next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
         next.renderPasses != settings.renderPasses || next.upscaledPasses != settings.upscaledPasses ||
@@ -502,9 +505,10 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             if (gpu.vendorID != 0x1002 || gpu.deviceID != 0x7590)
                 throw std::runtime_error("This build targets Radeon RX 9060 XT (gfx1200)");
             setStatus("Building MochiNR Vulkan pipelines");
-            b.build(*frame,s.modelPercent);
+            b.build(*frame,s.modelPercent,passes);
         }
-        if (b.point != frame->stage || b.generation != frame->swapchainGeneration || b.scale != s.modelPercent ||
+        if (b.point != frame->stage || b.runtimes.size() != passes ||
+            b.generation != frame->swapchainGeneration || b.scale != s.modelPercent ||
             b.extent.width != frame->extent.width || b.extent.height != frame->extent.height ||
             b.sceneExtent.width != region.extent.width || b.sceneExtent.height != region.extent.height ||
             b.format != frame->format) {
@@ -546,6 +550,7 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         look.skin_independent = s.independentSkin != 0;
         look.auto_mask = s.characterMask != 0;
         look.detail_stability = s.detailStability;
+        look.passes = passes;
         b.stage->set(look);
         nr::renodx::StageFrame stageFrame{};
         stageFrame.after_upscale = frame->stage != ENDFIELD_AMD_RENDER;
@@ -567,11 +572,14 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
                                    region.extent.height != b.lastRegion.extent.height;
         stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1 || regionChanged ||
                            !sameLook(s, b.lastLook) || temporal != b.usedTemporal;
-        stageFrame.style_grade = b.runtime->style_grade_active();
-        stageFrame.style_grade_accel = b.runtime->style_grade_accelerated();
-        bool applied = false;
-        const auto count = b.stage->record(cmd,stageFrame,[&](uint32_t,const nr::ColourFrame& proxy,
+        stageFrame.style_grade = b.runtimes.front()->style_grade_active();
+        stageFrame.style_grade_accel = b.runtimes.front()->style_grade_accelerated();
+        uint32_t applied = 0;
+        const auto count = b.stage->record(cmd,stageFrame,[&](uint32_t pass,const nr::ColourFrame& proxy,
                                                             const nr::ColourFrame& target,bool reset) {
+            if (pass >= b.runtimes.size())
+                return;
+            auto& runtime = *b.runtimes[pass];
             nr::Controls controls{};
             controls.style = static_cast<int>(look.style);
             controls.intensity = look.intensity;
@@ -600,7 +608,7 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
                 engine.depth_y = static_cast<uint32_t>(frame->depthOffset.y);
                 engine.depth_inverted = frame->depthInverted != 0;
                 engine.reset = reset;
-                applied = b.runtime->record_engine(cmd,engine,controls).frame.applied;
+                applied += runtime.record_engine(cmd,engine,controls).frame.applied;
                 return;
             }
             // The runtime's non-temporal path works in place. Preserve the stage's original proxy.
@@ -610,9 +618,9 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
                  {proxy.width,proxy.height});
             barrier(cmd,proxy.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,proxy.after);
             barrier(cmd,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,target.before);
-            applied = b.runtime->record(cmd,target,controls,reset).applied;
+            applied += runtime.record(cmd,target,controls,reset).applied;
         });
-        if (count != 1 || !applied) {
+        if (count != passes || applied != passes) {
             b.resetHistory = true;
             setStatus("MochiNR did not apply to this frame");
             return 0;
@@ -661,7 +669,7 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
                 : "MochiNR recorded after Vulkan FSR upscaling");
             return 1;
         }
-        const char* temporalStatus = b.runtime->motion_without_depth()
+        const char* temporalStatus = b.runtimes.front()->motion_without_depth()
             ? "MochiNR recorded before Vulkan FSR-FG (motion history; depth sampling disabled by MochiNR)"
             : "MochiNR recorded before Vulkan FSR-FG (same-frame depth + motion history)";
         setStatus(temporal ? temporalStatus

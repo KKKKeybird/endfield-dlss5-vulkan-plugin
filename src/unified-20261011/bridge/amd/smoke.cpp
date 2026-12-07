@@ -36,13 +36,16 @@ int main(int argc,char** argv) {
         api->setSettings(&settings);
         const uint32_t displayWidth = argc >= 3 ? static_cast<uint32_t>(std::stoul(argv[1])) : 128;
         const uint32_t displayHeight = argc >= 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 128;
-        const std::string_view stageName = argc == 4 ? argv[3] : "present";
+        const std::string_view stageName = argc >= 4 ? argv[3] : "present";
         const auto stage = stageName == "render" ? ENDFIELD_AMD_RENDER
             : stageName == "upscaled" ? ENDFIELD_AMD_UPSCALED : ENDFIELD_AMD_PRESENT;
         const bool present = stage == ENDFIELD_AMD_PRESENT;
-        settings.renderPasses = stage == ENDFIELD_AMD_RENDER;
-        settings.upscaledPasses = stage == ENDFIELD_AMD_UPSCALED;
-        settings.presentPasses = present;
+        const auto passes = argc >= 5 ? std::stoul(argv[4]) : 1ul;
+        if (passes == 0 || passes > ENDFIELD_AMD_MAX_PASSES)
+            throw std::runtime_error("Invalid NR pass count");
+        settings.renderPasses = stage == ENDFIELD_AMD_RENDER ? passes : 0;
+        settings.upscaledPasses = stage == ENDFIELD_AMD_UPSCALED ? passes : 0;
+        settings.presentPasses = present ? passes : 0;
         const std::array<VkExtent2D,2> extents{{{displayWidth,displayHeight},{192,192}}};
         for (const auto& extent : extents) {
             const uint32_t width = extent.width;

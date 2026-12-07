@@ -29,15 +29,14 @@ void draw(reshade::api::effect_runtime*) {
     ImGui::TextWrapped("%s", status);
     changed |= ImGui::Checkbox("Compare with original",&compare);
     if (ImGui::CollapsingHeader("NR layers", ImGuiTreeNodeFlags_DefaultOpen)) {
-        bool render = settings.renderPasses != 0;
-        bool upscaled = settings.upscaledPasses != 0;
-        bool present = settings.presentPasses != 0;
-        changed |= ImGui::Checkbox("Render", &render);
-        changed |= ImGui::Checkbox("Upscaled", &upscaled);
-        changed |= ImGui::Checkbox("Present", &present);
-        settings.renderPasses = render;
-        settings.upscaledPasses = upscaled;
-        settings.presentPasses = present;
+        const auto passes = [&changed](const char* label, uint32_t& value) {
+            int count = static_cast<int>(value);
+            changed |= ImGui::SliderInt(label, &count, 0, ENDFIELD_AMD_MAX_PASSES);
+            value = static_cast<uint32_t>(count);
+        };
+        passes("Render", settings.renderPasses);
+        passes("Upscaled", settings.upscaledPasses);
+        passes("Present", settings.presentPasses);
     }
     if (ImGui::CollapsingHeader("NR resolution", ImGuiTreeNodeFlags_DefaultOpen)) {
         constexpr const char* names[]{"Full (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)"};

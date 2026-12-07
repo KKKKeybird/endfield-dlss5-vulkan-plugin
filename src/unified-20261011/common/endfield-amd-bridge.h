@@ -7,6 +7,7 @@
 #define ENDFIELD_AMD_BRIDGE_ABI 7u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
+#define ENDFIELD_AMD_MAX_PASSES 4u
 
 #ifdef __cplusplus
 extern "C" {
