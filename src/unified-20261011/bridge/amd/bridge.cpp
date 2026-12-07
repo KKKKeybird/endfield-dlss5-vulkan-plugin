@@ -613,6 +613,14 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         stageFrame.colour = {b.images[5].image,frame->format,region.extent.width,region.extent.height};
         stageFrame.output = {b.images[6].image,frame->format,region.extent.width,region.extent.height};
         stageFrame.fast_motion_available = false;
+        if (!present) {
+            stageFrame.pre_exposure = frame->preExposure;
+            stageFrame.exposure_scale = frame->exposureScale;
+            stageFrame.auto_exposure = frame->autoExposure != 0;
+            if (frame->exposure)
+                stageFrame.exposure = {frame->exposure,frame->exposureFormat,1,1,
+                                       frame->exposureLayout,frame->exposureLayout};
+        }
         if (frame->motion) {
             stageFrame.motion = {frame->motion,frame->motionFormat,frame->motionExtent.width,frame->motionExtent.height,
                                  frame->motionLayout,frame->motionLayout};
@@ -676,6 +684,8 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             barrier(cmd,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,target.before);
             applied += runtime.record(cmd,target,controls,reset).applied;
         });
+        output->exposureFeed = b.stage->facts().feed;
+        output->historyReset = stageFrame.reset;
         if (count != passes || applied != passes) {
             b.resetHistory = true;
             std::snprintf(output->reason,sizeof(output->reason),

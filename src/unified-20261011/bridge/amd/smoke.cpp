@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <vector>
 
@@ -41,6 +42,9 @@ int main(int argc,char** argv) {
             : stageName == "upscaled" ? ENDFIELD_AMD_UPSCALED : ENDFIELD_AMD_PRESENT;
         const bool present = stage == ENDFIELD_AMD_PRESENT;
         const auto passes = argc >= 5 ? std::stoul(argv[4]) : 1ul;
+        const bool testExposure = argc >= 6 && std::string_view(argv[5]) == "exposure";
+        if (testExposure && present)
+            throw std::runtime_error("Exposure is an early-stage smoke test");
         if (passes == 0 || passes > ENDFIELD_AMD_MAX_PASSES)
             throw std::runtime_error("Invalid NR pass count");
         settings.renderPasses = stage == ENDFIELD_AMD_RENDER ? passes : 0;
@@ -52,7 +56,11 @@ int main(int argc,char** argv) {
             const uint32_t height = extent.height;
             if (!bridge || width < 32 || height < 32 || width > 4096 || height > 4096)
                 throw std::runtime_error("Invalid bridge or test extent");
-            const auto fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            const auto fmt = testExposure ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+            const size_t pixelBytes = testExposure ? 4 * sizeof(float) : 4;
+            nrvk::Context::Image exposure{};
+            if (testExposure)
+                exposure = vk.image(1,1,VK_FORMAT_R32_SFLOAT,true);
             auto real = vk.image(width,height,fmt,false);
             auto hudless = vk.image(width,height,fmt,false);
             auto motion = vk.image(width,height,VK_FORMAT_R32G32_SFLOAT,true);
@@ -69,8 +77,18 @@ int main(int argc,char** argv) {
             }
             auto original = clean;
             for (uint32_t x=0; x<8; ++x) original[(2*width+2+x)*4] = 255;
-            vk.upload(hudless,clean.data(),clean.size());
-            vk.upload(real,original.data(),original.size());
+            const auto encode = [&](const std::vector<uint8_t>& image) {
+                if (!testExposure)
+                    return image;
+                std::vector<uint8_t> linear(image.size() * sizeof(float));
+                for (size_t i = 0; i < image.size(); ++i) {
+                    const float value = image[i] / 255.0f;
+                    std::memcpy(linear.data() + i * sizeof(float), &value, sizeof(value));
+                }
+                return linear;
+            };
+            const auto cleanBytes = encode(clean);
+            vk.upload(hudless,cleanBytes.data(),cleanBytes.size());
             for (uint64_t frameId=1; frameId<=8; ++frameId) {
                 settings.compareOriginal = frameId == 5;
                 const bool differentScene = frameId == 4;
@@ -86,7 +104,12 @@ int main(int argc,char** argv) {
                 auto input = original;
                 if (differentScene)
                     for (size_t pixel=0; pixel<input.size(); pixel+=4) input[pixel+2] = 255;
+                input = encode(input);
                 vk.upload(real,input.data(),input.size());
+                if (testExposure) {
+                    const float exposureValue = frameId % 2 ? 1.1f : 1.2f;
+                    vk.upload(exposure,&exposureValue,sizeof(exposureValue));
+                }
                 EndfieldAmdOutput output{};
                 uint32_t recorded = 0;
                 vk.one_shot([&](VkCommandBuffer cmd) {
@@ -96,6 +119,13 @@ int main(int argc,char** argv) {
                     frame.commandBuffer = cmd; frame.realColor = real.handle; frame.realLayout = real.layout;
                     frame.hudlessColor = hudless.handle; frame.hudlessLayout = hudless.layout;
                     frame.format = fmt; frame.extent = extent;
+                    if (testExposure) {
+                        frame.exposure = exposure.handle;
+                        frame.exposureFormat = exposure.format;
+                        frame.exposureLayout = exposure.layout;
+                        frame.preExposure = 1.1f;
+                        frame.exposureScale = 1.0f;
+                    }
                     frame.region = {{1,1},{width-2,height-4}};
                     frame.motion = motion.handle; frame.motionLayout = motion.layout;
                     frame.motionFormat = motion.format;
@@ -129,7 +159,9 @@ int main(int argc,char** argv) {
                     throw std::runtime_error("MochiNR did not report the guide fallback");
                 if (present && frameId == 7 && mode.find("motion history") == std::string_view::npos)
                     throw std::runtime_error("MochiNR did not recover temporal guidance");
-                std::vector<uint8_t> result(original.size());
+                if (testExposure && recorded && output.exposureFeed != 1)
+                    throw std::runtime_error("The game exposure texture was not used");
+                std::vector<uint8_t> result(input.size());
                 vk.download(real,result.data(),result.size());
                 if (render && recorded) {
                     if (result != input)
@@ -146,13 +178,15 @@ int main(int argc,char** argv) {
                     for (uint32_t x=0; x<width; ++x) {
                         if (x != 0 && x != width-1 && y != 0 && y < height-3)
                             continue;
-                        const size_t pixel = (size_t(y)*width+x)*4;
-                        if (!std::equal(result.data()+pixel,result.data()+pixel+4,input.data()+pixel))
+                        const size_t pixel = (size_t(y)*width+x)*pixelBytes;
+                        if (!std::equal(result.data()+pixel,result.data()+pixel+pixelBytes,input.data()+pixel))
                             throw std::runtime_error("NR edited outside the scene rectangle");
                     }
                 }
             }
             api->destroy(bridge);
+            if (testExposure)
+                vk.destroy(exposure);
             vk.destroy(motion);
             vk.destroy(depth);
             vk.destroy(hudless);

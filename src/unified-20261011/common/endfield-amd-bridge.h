@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 9u
+#define ENDFIELD_AMD_BRIDGE_ABI 10u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 #define ENDFIELD_AMD_MAX_PASSES 4u
@@ -67,12 +67,20 @@ typedef struct EndfieldAmdFrame {
     VkImageUsageFlags depthUsage;
     VkBool32 depthInverted;
     EndfieldAmdStage stage;
+    VkImage exposure;
+    VkFormat exposureFormat;
+    VkImageLayout exposureLayout;
+    float preExposure;
+    float exposureScale;
+    VkBool32 autoExposure;
 } EndfieldAmdFrame;
 
 typedef struct EndfieldAmdOutput {
     VkImage hudlessColor;
     VkImageLayout layout;
     VkImage renderColor;
+    int32_t exposureFeed; // -1 no normalization, 0 content meter, 1 game texture, 2 fixed
+    VkBool32 historyReset;
     char reason[256];
 } EndfieldAmdOutput;
 

@@ -795,17 +795,17 @@ index 209c299c..d8ca1f4f 100644
      void DestroyFGContext() override final;
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
-index 00000000..9f6e818d
+index 00000000..d7f6b69c
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,146 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
 +#include <stdint.h>
 +#include <vulkan/vulkan.h>
 +
-+#define ENDFIELD_AMD_BRIDGE_ABI 9u
++#define ENDFIELD_AMD_BRIDGE_ABI 10u
 +#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 +#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 +#define ENDFIELD_AMD_MAX_PASSES 4u
@@ -868,12 +868,20 @@ index 00000000..9f6e818d
 +    VkImageUsageFlags depthUsage;
 +    VkBool32 depthInverted;
 +    EndfieldAmdStage stage;
++    VkImage exposure;
++    VkFormat exposureFormat;
++    VkImageLayout exposureLayout;
++    float preExposure;
++    float exposureScale;
++    VkBool32 autoExposure;
 +} EndfieldAmdFrame;
 +
 +typedef struct EndfieldAmdOutput {
 +    VkImage hudlessColor;
 +    VkImageLayout layout;
 +    VkImage renderColor;
++    int32_t exposureFeed; // -1 no normalization, 0 content meter, 1 game texture, 2 fixed
++    VkBool32 historyReset;
 +    char reason[256];
 +} EndfieldAmdOutput;
 +
@@ -1653,10 +1661,10 @@ index b8caf9f4..5d105f79 100644
          if (HasExtension(newExtensionList, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
              addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-index d3c64489..0a2be632 100644
+index d3c64489..a2ca88ef 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-@@ -7,9 +7,149 @@
+@@ -7,9 +7,162 @@
  #include "MathUtils.h"
  #include <fsr4/FSR4DriverProviderVk.h>
  #include <fsr4/FSR4Models.h>
@@ -1715,6 +1723,7 @@ index d3c64489..0a2be632 100644
 +    const bool previousRetired = Hudfix_Vk::RecordingRetired(Device, layer.command, layer.recording);
 +    if (layer.recording && !previousRetired)
 +    {
++        ++layer.skippedBusy;
 +        if (!layer.reportedBusy)
 +        {
 +            LOG_DEBUG("Endfield Vulkan NR {}: previous command buffer still owns the NR resources",
@@ -1800,13 +1809,25 @@ index d3c64489..0a2be632 100644
 +    EndfieldLayerStatus(layer, frame.stage, "recorded");
 +    if (firstRecord)
 +        LOG_INFO("Endfield Vulkan NR {} layer recorded", stageName);
++    ++layer.recordedFrames;
++    layer.historyResets += output.historyReset != VK_FALSE;
++    if (!layer.lastSummaryFrame || frame.frameId - layer.lastSummaryFrame >= 120)
++    {
++        LOG_INFO("Endfield Vulkan NR {} frame {}: recorded {}, busy {}, history resets {}, exposure feed {}, "
++                 "texture copyable {}, format {}, pre-exposure {}, exposure scale {}", stageName, frame.frameId,
++                 layer.recordedFrames, layer.skippedBusy, layer.historyResets, output.exposureFeed,
++                 frame.exposure != VK_NULL_HANDLE, static_cast<int>(frame.exposureFormat),
++                 frame.preExposure, frame.exposureScale);
++        layer.lastSummaryFrame = frame.frameId;
++        layer.recordedFrames = layer.skippedBusy = layer.historyResets = 0;
++    }
 +    return output.renderColor;
 +}
 +
  static inline uint32_t ffxApiGetSurfaceFormatVKLocal(VkFormat fmt)
  {
      switch (fmt)
-@@ -303,7 +443,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+@@ -303,7 +456,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
      auto& upscalerIndex =
          Config::Instance()->FfxUpscalerIndexFor(_customUpscaler != nullptr ? _customUpscaler->name : "");
      _name = "FSR";
@@ -1817,7 +1838,7 @@ index d3c64489..0a2be632 100644
 
      SetInit(true);
 
-@@ -706,6 +848,113 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -706,6 +861,131 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          }
      }
 
@@ -1885,6 +1906,24 @@ index d3c64489..0a2be632 100644
 +        frame.extent = { view.Width, view.Height };
 +        frame.region.extent = area;
 +        frame.reset = params.reset;
++        frame.preExposure = params.preExposure;
++        frame.exposureScale = 1.0f;
++        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, &frame.exposureScale);
++        frame.autoExposure = AutoExposure();
++        if (paramExp != nullptr)
++        {
++            const auto& exposure = paramExp->Resource.ImageViewInfo;
++            const auto& range = exposure.SubresourceRange;
++            frame.exposureFormat = exposure.Format;
++            if (exposure.Image != VK_NULL_HANDLE && exposure.Width && exposure.Height &&
++                range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && range.baseMipLevel == 0 &&
++                range.baseArrayLayer == 0 && exposure.Image == params.exposure.resource &&
++                (Hudfix_Vk::ImageUsage(Device, exposure.Image) & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0)
++            {
++                frame.exposure = exposure.Image;
++                frame.exposureLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            }
++        }
 +        if (paramVelocity != nullptr)
 +        {
 +            const auto& motion = paramVelocity->Resource.ImageViewInfo;
@@ -1931,7 +1970,7 @@ index d3c64489..0a2be632 100644
      LOG_DEBUG("Dispatch!!");
      auto result = _ffx->Dispatch(&_context, &params.header);
 
-@@ -715,5 +964,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+@@ -715,5 +995,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
          return false;
      }
 
@@ -1940,7 +1979,7 @@ index d3c64489..0a2be632 100644
      return true;
  }
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
-index a7927979..20073913 100644
+index a7927979..79c2a05e 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
 @@ -6,6 +6,7 @@
@@ -1951,7 +1990,7 @@ index a7927979..20073913 100644
 
  class FFXFeatureVk : public FFXFeature, public IFeature_Vk
  {
-@@ -26,6 +27,29 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+@@ -26,6 +27,33 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
 
      // Last logged inputs of the driver provided FSR 4
      std::string _lastFsr4Inputs;
@@ -1970,6 +2009,10 @@ index a7927979..20073913 100644
 +        uint32_t passes = 0;
 +        bool reset = true;
 +        bool reportedBusy = false;
++        uint64_t lastSummaryFrame = 0;
++        uint32_t recordedFrames = 0;
++        uint32_t skippedBusy = 0;
++        uint32_t historyResets = 0;
 +        std::string lastBridgeFailure {};
 +        std::string lastReason {};
 +    };
@@ -1981,7 +2024,7 @@ index a7927979..20073913 100644
 
    protected:
      bool InitFFX(const NVSDK_NGX_Parameter* InParameters);
-@@ -53,6 +77,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+@@ -53,6 +81,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
          if (State::Instance().isShuttingDown)
              return;
 
