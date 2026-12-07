@@ -7,7 +7,7 @@ index 667d74ab..a8030e7f 100644
      resource.format = copy.format;
      resource.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 +    resource.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
- 
+
      return true;
  }
 diff --git a/OptiScaler/framegen/IFGFeature_Vk.h b/OptiScaler/framegen/IFGFeature_Vk.h
@@ -29,7 +29,7 @@ index 3d53f80b..c661ec86 100644
      int frameIndex = -1;
 +    uint64_t streamlineFrameId = 0; // Explicit tag token. Zero means unknown.
  };
- 
+
  class IFGFeature_Vk : public virtual IFGFeature
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 index d1e49c0f..4a300a88 100644
@@ -37,14 +37,14 @@ index d1e49c0f..4a300a88 100644
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,104 @@
  #include "FSRFG_Vk.h"
- 
+
  #include <State.h>
 +#include <Util.h>
  #include <hooks/Vulkan_Hooks.h>
  #include <fsr4/FSR4DriverProviderVk.h>
- 
+
  #include <magic_enum.hpp>
- 
+
 +bool FSRFG_Vk::AmdBridgeRequested()
 +{
 +    const auto module = GetModuleHandleW(ENDFIELD_AMD_BRIDGE_MODULE);
@@ -143,7 +143,7 @@ index d1e49c0f..4a300a88 100644
 @@ -268,6 +361,27 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      LOG_INFO("Using {} FG swapchain from {}", UsesDriver() ? "driver" : "SDK",
               Util::ModulePath(_ffxSwapchain->dll).filename().string());
- 
+
 +    constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 +    _amdTransferImages = false;
 +    if (_custom == nullptr && _ffxSwapchain->vkBackendV2 && _amdHost.instance != VK_NULL_HANDLE &&
@@ -170,7 +170,7 @@ index d1e49c0f..4a300a88 100644
      swapchainVersion.version = FFX_FGSWAPCHAIN_VERSION_VK_V2;
 @@ -306,6 +420,15 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      }
- 
+
      auto result = _ffxSwapchain->CreateContext(&_swapChainContext, &desc.header, nullptr);
 +    if (result != FFX_API_RETURN_OK && _amdTransferImages && desc.createInfo.imageUsage != pCreateInfo->imageUsage)
 +    {
@@ -182,7 +182,7 @@ index d1e49c0f..4a300a88 100644
 +        result = _ffxSwapchain->CreateContext(&_swapChainContext, &desc.header, nullptr);
 +    }
      LOG_INFO("Swapchain context creation result: {}", FfxApiProxy::ReturnCodeToString(result));
- 
+
      if (result != FFX_API_RETURN_OK)
 @@ -323,6 +446,7 @@ bool FSRFG_Vk::CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR*
      _swapchainAllocator = pAllocator;
@@ -190,7 +190,7 @@ index d1e49c0f..4a300a88 100644
      _swapchainExtent = pCreateInfo->imageExtent;
 +    ++_amdSwapchainGeneration;
      *pSwapchain = _swapchain;
- 
+
      return true;
 @@ -384,7 +508,7 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
          else
@@ -200,11 +200,11 @@ index d1e49c0f..4a300a88 100644
 +            prepared = Dispatch(pPresentInfo, queue == _gameQueue);
          }
      }
- 
+
 @@ -421,7 +545,25 @@ void FSRFG_Vk::ReleaseSwapchainContext()
  {
      OwnedLockGuard lock(Mutex, 1);
- 
+
 +    if (_amdSession != nullptr)
 +    {
 +        // Finish both the prepare queue and driver-owned presents before retiring FFX input images.
@@ -224,13 +224,13 @@ index d1e49c0f..4a300a88 100644
 +        frame.store(0, std::memory_order_relaxed);
 +    _lastDispatchedFrameHadNr = false;
 +    _amdValidDispatches = 0;
- 
+
      if (_swapChainContext != nullptr)
      {
 @@ -573,6 +715,9 @@ void FSRFG_Vk::CreateContext()
          override.versionId = state.ffxFGVersionIds[index];
          _version.parse_version(state.ffxFGVersionNames[index]);
- 
+
 +        if (_amdTransferImages && _custom == nullptr && _ffx->vkBackendV2 && _version == feature_version(4, 0, 2))
 +            backendDesc.header.pNext = &fgVersion.header;
 +
@@ -240,17 +240,17 @@ index d1e49c0f..4a300a88 100644
 @@ -591,7 +736,8 @@ void FSRFG_Vk::CreateContext()
          result = _ffx->CreateContext(&_fgContext, &createFg.header, nullptr);
      }
- 
+
 -    LOG_INFO("FG context creation result: {}", FfxApiProxy::ReturnCodeToString(result));
 +    LOG_INFO("FG {}.{}.{} context creation result: {}", _version.major, _version.minor, _version.patch,
 +             FfxApiProxy::ReturnCodeToString(result));
- 
+
      _contextFlags = flags;
      _isActive = result == FFX_API_RETURN_OK;
 @@ -658,8 +804,16 @@ void FSRFG_Vk::QueryVersions()
- 
+
      void* deviceContext = _device != VK_NULL_HANDLE ? &backendDesc.vkDevice : nullptr;
- 
+
 -    FfxApiProxy::VULKAN_QueryFgVersions(deviceContext, state.ffxFGVersionIds, state.ffxFGVersionNames,
 -                                        _custom != nullptr ? &_custom->module : nullptr);
 +    {
@@ -263,9 +263,9 @@ index d1e49c0f..4a300a88 100644
 +    for (const auto* name : state.ffxFGVersionNames)
 +        LOG_INFO("Vulkan FG version available (native GPU, device present={}): {}", deviceContext != nullptr,
 +                 name != nullptr ? name : "(unnamed)");
- 
+
      auto config = Config::Instance();
- 
+
 @@ -718,6 +872,7 @@ void FSRFG_Vk::Activate()
      {
          _isActive = true;
@@ -273,22 +273,22 @@ index d1e49c0f..4a300a88 100644
 +        _amdReset = true;
      }
  }
- 
+
 @@ -727,7 +882,10 @@ void FSRFG_Vk::Deactivate()
          return;
- 
+
      if (_fgContext == nullptr || ConfigureEnabled(false) == FFX_API_RETURN_OK)
 +    {
          _isActive = false;
 +        _amdReset = true;
 +    }
  }
- 
+
  void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
 @@ -795,13 +953,214 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
- 
+
 +bool FSRFG_Vk::WaitForAmdBridge()
 +{
 +    if (!_amdWorkPending)
@@ -495,16 +495,16 @@ index d1e49c0f..4a300a88 100644
      // Done in QueuePresent, the prepare has to wait for the present's semaphores
      return false;
  }
- 
+
 -VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 +VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo, bool onGameQueue)
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
 @@ -885,7 +1244,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
- 
+
      _hudlessInCopy[fIndex] = false;
- 
+
 -    if (auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex); hudless && fitsSwapchain)
 +    auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
 +    if (hudless && fitsSwapchain)
@@ -514,7 +514,7 @@ index d1e49c0f..4a300a88 100644
 @@ -921,6 +1281,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
- 
+
 +    const auto originalHudless = fgConfig.HUDLessColor;
 +    if (_amdTransferImages)
 +    {
@@ -553,7 +553,7 @@ index d1e49c0f..4a300a88 100644
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
 @@ -931,7 +1325,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
- 
+
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
 +    {
@@ -565,13 +565,13 @@ index d1e49c0f..4a300a88 100644
 +        _amdReset = true;
          return VK_NULL_HANDLE;
 +    }
- 
+
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
 @@ -979,6 +1381,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
- 
+
 +    if (result != FFX_API_RETURN_OK && originalHudless.resource != fgConfig.HUDLessColor.resource)
 +    {
 +        fgConfig.HUDLessColor = originalHudless;
@@ -582,9 +582,9 @@ index d1e49c0f..4a300a88 100644
 +
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
- 
+
 @@ -1001,10 +1411,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
- 
+
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
 +        if (originalHudless.resource != fgConfig.HUDLessColor.resource)
@@ -596,7 +596,7 @@ index d1e49c0f..4a300a88 100644
          LOG_ERROR("vkQueueSubmit error: {}", magic_enum::enum_name(submitResult));
          return VK_NULL_HANDLE;
      }
- 
+
 +    if (_amdSession != nullptr)
 +    {
 +        _amdWorkPending = true; // A bypass can still contain private scratch commands.
@@ -606,7 +606,7 @@ index d1e49c0f..4a300a88 100644
 +            _amdReset = true;
 +    }
      UiUnblendSubmitted(fIndex, unblended);
- 
+
      return _preparedSemaphore[fIndex];
 @@ -1038,11 +1462,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
      {
@@ -614,7 +614,7 @@ index d1e49c0f..4a300a88 100644
          params->numGeneratedFrames = 0;
 +        return FFX_API_RETURN_OK;
      }
- 
+
 +    // Reset interpolation history when consecutive submitted frames differ in NR coverage.
 +    const auto submitted = _amdSubmittedFrames[fIndex].load(std::memory_order_acquire);
 +    const bool hasNr = submitted == ((params->frameID << 1) | 1u);
@@ -622,7 +622,7 @@ index d1e49c0f..4a300a88 100644
 +    params->reset |= nrTransition;
 +
      DispatchHudShaders(params);
- 
+
 -    return _ffx->Dispatch(&_fgContext, &params->header);
 +    LOG_TRACE("FG callback: frame {}, generated {}", params->frameID, params->numGeneratedFrames);
 +
@@ -636,7 +636,7 @@ index d1e49c0f..4a300a88 100644
 +    }
 +    return result;
  }
- 
+
  void FSRFG_Vk::DispatchHudShaders(ffxDispatchDescFrameGeneration* params)
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.h b/OptiScaler/framegen/ffx/FSRFG_Vk.h
 index 209c299c..60003441 100644
@@ -647,11 +647,11 @@ index 209c299c..60003441 100644
  #include <shaders/hud_copy/HudCopy_Vk.h>
  #include <shaders/hudless_compare_compute/HCC_Vk.h>
 +#include "endfield-amd-bridge.h"
- 
+
  // FSR 3.1 FG from the FFX SDK 1.1.4, the last one with Vulkan support,
  // or ML FG (FSR 4) with its swapchain from the AMD Vulkan driver
 @@ -64,6 +65,25 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
- 
+
      // Signaled by the prepare after the game's present semaphores, the present waits for it
      VkSemaphore _preparedSemaphore[BUFFER_COUNT] {};
 +    EndfieldAmdHost _amdHost {};
@@ -673,13 +673,13 @@ index 209c299c..60003441 100644
 +    void RecordAmdBridge(VkCommandBuffer cmd, const VkPresentInfoKHR* present, const VkFGResource& hudless,
 +                         const VkFGResource& motion, const VkFGResource& depth,
 +                         ffxConfigureDescFrameGeneration& config, bool reset);
- 
+
      void CreateContext();
      void QueryVersions();
 @@ -73,7 +93,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
      ffxReturnCode_t ConfigureEnabled(bool enabled);
      void ConfigureFramePaceTuning();
- 
+
 -    VkSemaphore Dispatch(const VkPresentInfoKHR* pPresentInfo);
 +    VkSemaphore Dispatch(const VkPresentInfoKHR* pPresentInfo, bool onGameQueue);
      ffxReturnCode_t DispatchCallback(ffxDispatchDescFrameGeneration* params);
@@ -687,7 +687,7 @@ index 209c299c..60003441 100644
      VkImageView PresentView(VkImage image);
 @@ -87,6 +107,8 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
      feature_version Version() override final { return _version; }
- 
+
      bool Present() override final;
 +    static bool AmdBridgeRequested();
 +    void SetAmdDeviceFeatures(VkInstance instance, const VkDeviceCreateInfo& info);
@@ -695,19 +695,232 @@ index 209c299c..60003441 100644
      void Deactivate() override final;
      void DestroyFGContext() override final;
 diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
-index ea9208cc..14e4fcdf 100644
+index ea9208cc..6a1d2d75 100644
 --- a/OptiScaler/hooks/Vulkan_Hooks.cpp
 +++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
-@@ -793,6 +793,9 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
+@@ -689,6 +689,7 @@ static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAll
+     if (device != VK_NULL_HANDLE)
+     {
+         MenuOverlayVk::ReleaseDevice(device);
++        Hudfix_Vk::ForgetDevice(device);
+         DeferredRelease::ReleaseOwner((uint64_t) device);
+
+         {
+@@ -793,6 +794,9 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
          timelineSemaphoresEnabled = TimelineSemaphoresEnabled(&localCreateInfo);
- 
+
          result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
 +        if (result == VK_SUCCESS && FSRFG_Vk::AmdBridgeRequested())
 +            if (auto* ffx = dynamic_cast<FSRFG_Vk*>(fg))
 +                ffx->SetAmdDeviceFeatures(physicalDeviceInstance, localCreateInfo);
      }
- 
+
      if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
+@@ -826,7 +830,12 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
+     {
+         fg->OnDeviceCreated(*pDevice);
+         HookDevice(*pDevice);
+-        Hudfix_Vk::HookDevice(*pDevice);
++    }
++    if (result == VK_SUCCESS)
++    {
++        const bool trackImageUsage = FSRFG_Vk::AmdBridgeRequested();
++        if (fg != nullptr || trackImageUsage)
++            Hudfix_Vk::HookDevice(*pDevice, trackImageUsage);
+     }
+
+     if (result == VK_SUCCESS && Config::Instance()->OverlayMenu.value_or_default())
+diff --git a/OptiScaler/hudfix/Hudfix_Vk.cpp b/OptiScaler/hudfix/Hudfix_Vk.cpp
+index 9bae2a71..5e20fa4f 100644
+--- a/OptiScaler/hudfix/Hudfix_Vk.cpp
++++ b/OptiScaler/hudfix/Hudfix_Vk.cpp
+@@ -20,6 +20,8 @@ struct ImageInfo
+     VkFormat format = VK_FORMAT_UNDEFINED;
+     VkExtent2D extent {};
+     bool swapchain = false;
++    VkDevice device = VK_NULL_HANDLE;
++    VkImageUsageFlags usage = 0;
+ };
+
+ struct AttachmentOps
+@@ -106,6 +108,7 @@ static int _candidateCount = 0;
+
+ static std::shared_mutex _trackMutex;
+ static ankerl::unordered_dense::map<VkImage, ImageInfo> _images;
++static std::atomic_bool _trackImageUsage = false;
+ static ankerl::unordered_dense::map<VkImageView, VkImage> _views;
+ static ankerl::unordered_dense::map<VkFramebuffer, std::vector<VkImage>> _framebuffers;
+ static ankerl::unordered_dense::map<VkRenderPass, std::vector<AttachmentOps>> _renderPasses;
+@@ -291,6 +294,20 @@ void Hudfix_Vk::AddSwapchainImages(const VkImage* images, uint32_t count)
+         _images[images[i]] = { fg->SwapchainFormat(), fg->SwapchainExtent(), true };
+ }
+
++VkImageUsageFlags Hudfix_Vk::ImageUsage(VkDevice device, VkImage image)
++{
++    std::shared_lock lock(_trackMutex);
++    const auto entry = _images.find(image);
++    return entry != _images.end() && entry->second.device == device ? entry->second.usage : 0;
++}
++
++void Hudfix_Vk::ForgetDevice(VkDevice device)
++{
++    std::unique_lock lock(_trackMutex);
++    if (_trackImageUsage)
++        std::erase_if(_images, [device](const auto& entry) { return entry.second.device == device; });
++}
++
+ static void CheckTrackedImage(VkCommandBuffer cmdBuffer, VkImage image, VkImageLayout layout)
+ {
+     ImageInfo info;
+@@ -714,10 +731,12 @@ static VkResult hkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateI
+     const VkImageUsageFlags candidateUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+
+     if (result == VK_SUCCESS && pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+-        pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT && (pCreateInfo->usage & candidateUsage))
++        pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
++        (_trackImageUsage || (pCreateInfo->usage & candidateUsage)))
+     {
+         std::unique_lock lock(_trackMutex);
+-        _images[*pImage] = { pCreateInfo->format, { pCreateInfo->extent.width, pCreateInfo->extent.height } };
++        _images[*pImage] = { pCreateInfo->format, { pCreateInfo->extent.width, pCreateInfo->extent.height },
++                            false, device, pCreateInfo->usage };
+     }
+
+     return result;
+@@ -1080,13 +1099,17 @@ VALIDATE_MEMBER_HOOK(hkCmdDispatchBase<o_CmdDispatchBase>, PFN_vkCmdDispatchBase
+
+ #pragma endregion
+
+-void Hudfix_Vk::HookDevice(VkDevice device)
++void Hudfix_Vk::HookDevice(VkDevice device, bool trackImageUsage)
+ {
+-    if (o_CreateImage != nullptr || Config::Instance()->FGDisableHUDFix.value_or_default())
++    if (trackImageUsage)
++        _trackImageUsage = true;
++    if (o_CreateImage != nullptr)
+         return;
+
+     // Only the upscaler input searches, the input doesn't change to it later
+-    if (State::Instance().activeFgInput != FGInput::Upscaler)
++    const bool searchHudless = State::Instance().activeFgInput == FGInput::Upscaler &&
++        !Config::Instance()->FGDisableHUDFix.value_or_default();
++    if (!searchHudless && !trackImageUsage)
+         return;
+
+     LOG_FUNC();
+@@ -1172,50 +1195,53 @@ void Hudfix_Vk::HookDevice(VkDevice device)
+
+     attach("vkCreateImage", o_CreateImage, hkCreateImage);
+     attach("vkDestroyImage", o_DestroyImage, hkDestroyImage);
+-    attach("vkCreateImageView", o_CreateImageView, hkCreateImageView);
+-    attach("vkDestroyImageView", o_DestroyImageView, hkDestroyImageView);
+-    attach("vkCreateFramebuffer", o_CreateFramebuffer, hkCreateFramebuffer);
+-    attach("vkDestroyFramebuffer", o_DestroyFramebuffer, hkDestroyFramebuffer);
+-    attach("vkCreateRenderPass", o_CreateRenderPass, hkCreateRenderPass);
+-    attach("vkCreateRenderPass2", o_CreateRenderPass2, hkCreateRenderPass2<o_CreateRenderPass2>);
+-    attach("vkCreateRenderPass2KHR", o_CreateRenderPass2KHR, hkCreateRenderPass2<o_CreateRenderPass2KHR>);
+-    attach("vkDestroyRenderPass", o_DestroyRenderPass, hkDestroyRenderPass);
+-    attach("vkCmdBeginRenderPass", o_CmdBeginRenderPass, hkCmdBeginRenderPass);
+-    attach("vkCmdBeginRenderPass2", o_CmdBeginRenderPass2, hkCmdBeginRenderPass2<o_CmdBeginRenderPass2>);
+-    attach("vkCmdBeginRenderPass2KHR", o_CmdBeginRenderPass2KHR, hkCmdBeginRenderPass2<o_CmdBeginRenderPass2KHR>);
+-    attach("vkCmdEndRenderPass", o_CmdEndRenderPass, hkCmdEndRenderPass);
+-    attach("vkCmdEndRenderPass2", o_CmdEndRenderPass2, hkCmdEndRenderPass2<o_CmdEndRenderPass2>);
+-    attach("vkCmdEndRenderPass2KHR", o_CmdEndRenderPass2KHR, hkCmdEndRenderPass2<o_CmdEndRenderPass2KHR>);
+-    attach("vkCmdBeginRendering", o_CmdBeginRendering, hkCmdBeginRendering<o_CmdBeginRendering>);
+-    attach("vkCmdBeginRenderingKHR", o_CmdBeginRenderingKHR, hkCmdBeginRendering<o_CmdBeginRenderingKHR>);
+-    attach("vkCmdEndRendering", o_CmdEndRendering, hkCmdEndRendering<o_CmdEndRendering>);
+-    attach("vkCmdEndRenderingKHR", o_CmdEndRenderingKHR, hkCmdEndRendering<o_CmdEndRenderingKHR>);
+-    attach("vkAllocateDescriptorSets", o_AllocateDescriptorSets, hkAllocateDescriptorSets);
+-    attach("vkUpdateDescriptorSets", o_UpdateDescriptorSets, hkUpdateDescriptorSets);
+-    attach("vkCreateDescriptorUpdateTemplate", o_CreateDescriptorUpdateTemplate,
+-           hkCreateDescriptorUpdateTemplate<o_CreateDescriptorUpdateTemplate>);
+-    attach("vkCreateDescriptorUpdateTemplateKHR", o_CreateDescriptorUpdateTemplateKHR,
+-           hkCreateDescriptorUpdateTemplate<o_CreateDescriptorUpdateTemplateKHR>);
+-    attach("vkDestroyDescriptorUpdateTemplate", o_DestroyDescriptorUpdateTemplate,
+-           hkDestroyDescriptorUpdateTemplate<o_DestroyDescriptorUpdateTemplate>);
+-    attach("vkDestroyDescriptorUpdateTemplateKHR", o_DestroyDescriptorUpdateTemplateKHR,
+-           hkDestroyDescriptorUpdateTemplate<o_DestroyDescriptorUpdateTemplateKHR>);
+-    attach("vkUpdateDescriptorSetWithTemplate", o_UpdateDescriptorSetWithTemplate,
+-           hkUpdateDescriptorSetWithTemplate<o_UpdateDescriptorSetWithTemplate>);
+-    attach("vkUpdateDescriptorSetWithTemplateKHR", o_UpdateDescriptorSetWithTemplateKHR,
+-           hkUpdateDescriptorSetWithTemplate<o_UpdateDescriptorSetWithTemplateKHR>);
+-    attach("vkBeginCommandBuffer", o_BeginCommandBuffer, hkBeginCommandBuffer);
+-    attach("vkCmdBindDescriptorSets", o_CmdBindDescriptorSets, hkCmdBindDescriptorSets);
+-    attach("vkCmdPushDescriptorSet", o_CmdPushDescriptorSet, hkCmdPushDescriptorSet<o_CmdPushDescriptorSet>);
+-    attach("vkCmdPushDescriptorSetKHR", o_CmdPushDescriptorSetKHR, hkCmdPushDescriptorSet<o_CmdPushDescriptorSetKHR>);
+-    attach("vkCmdPushDescriptorSetWithTemplate", o_CmdPushDescriptorSetWithTemplate,
+-           hkCmdPushDescriptorSetWithTemplate<o_CmdPushDescriptorSetWithTemplate>);
+-    attach("vkCmdPushDescriptorSetWithTemplateKHR", o_CmdPushDescriptorSetWithTemplateKHR,
+-           hkCmdPushDescriptorSetWithTemplate<o_CmdPushDescriptorSetWithTemplateKHR>);
+-    attach("vkCmdDispatch", o_CmdDispatch, hkCmdDispatch);
+-    attach("vkCmdDispatchIndirect", o_CmdDispatchIndirect, hkCmdDispatchIndirect);
+-    attach("vkCmdDispatchBase", o_CmdDispatchBase, hkCmdDispatchBase<o_CmdDispatchBase>);
+-    attach("vkCmdDispatchBaseKHR", o_CmdDispatchBaseKHR, hkCmdDispatchBase<o_CmdDispatchBaseKHR>);
++    if (searchHudless)
++    {
++        attach("vkCreateImageView", o_CreateImageView, hkCreateImageView);
++        attach("vkDestroyImageView", o_DestroyImageView, hkDestroyImageView);
++        attach("vkCreateFramebuffer", o_CreateFramebuffer, hkCreateFramebuffer);
++        attach("vkDestroyFramebuffer", o_DestroyFramebuffer, hkDestroyFramebuffer);
++        attach("vkCreateRenderPass", o_CreateRenderPass, hkCreateRenderPass);
++        attach("vkCreateRenderPass2", o_CreateRenderPass2, hkCreateRenderPass2<o_CreateRenderPass2>);
++        attach("vkCreateRenderPass2KHR", o_CreateRenderPass2KHR, hkCreateRenderPass2<o_CreateRenderPass2KHR>);
++        attach("vkDestroyRenderPass", o_DestroyRenderPass, hkDestroyRenderPass);
++        attach("vkCmdBeginRenderPass", o_CmdBeginRenderPass, hkCmdBeginRenderPass);
++        attach("vkCmdBeginRenderPass2", o_CmdBeginRenderPass2, hkCmdBeginRenderPass2<o_CmdBeginRenderPass2>);
++        attach("vkCmdBeginRenderPass2KHR", o_CmdBeginRenderPass2KHR, hkCmdBeginRenderPass2<o_CmdBeginRenderPass2KHR>);
++        attach("vkCmdEndRenderPass", o_CmdEndRenderPass, hkCmdEndRenderPass);
++        attach("vkCmdEndRenderPass2", o_CmdEndRenderPass2, hkCmdEndRenderPass2<o_CmdEndRenderPass2>);
++        attach("vkCmdEndRenderPass2KHR", o_CmdEndRenderPass2KHR, hkCmdEndRenderPass2<o_CmdEndRenderPass2KHR>);
++        attach("vkCmdBeginRendering", o_CmdBeginRendering, hkCmdBeginRendering<o_CmdBeginRendering>);
++        attach("vkCmdBeginRenderingKHR", o_CmdBeginRenderingKHR, hkCmdBeginRendering<o_CmdBeginRenderingKHR>);
++        attach("vkCmdEndRendering", o_CmdEndRendering, hkCmdEndRendering<o_CmdEndRendering>);
++        attach("vkCmdEndRenderingKHR", o_CmdEndRenderingKHR, hkCmdEndRendering<o_CmdEndRenderingKHR>);
++        attach("vkAllocateDescriptorSets", o_AllocateDescriptorSets, hkAllocateDescriptorSets);
++        attach("vkUpdateDescriptorSets", o_UpdateDescriptorSets, hkUpdateDescriptorSets);
++        attach("vkCreateDescriptorUpdateTemplate", o_CreateDescriptorUpdateTemplate,
++               hkCreateDescriptorUpdateTemplate<o_CreateDescriptorUpdateTemplate>);
++        attach("vkCreateDescriptorUpdateTemplateKHR", o_CreateDescriptorUpdateTemplateKHR,
++               hkCreateDescriptorUpdateTemplate<o_CreateDescriptorUpdateTemplateKHR>);
++        attach("vkDestroyDescriptorUpdateTemplate", o_DestroyDescriptorUpdateTemplate,
++               hkDestroyDescriptorUpdateTemplate<o_DestroyDescriptorUpdateTemplate>);
++        attach("vkDestroyDescriptorUpdateTemplateKHR", o_DestroyDescriptorUpdateTemplateKHR,
++               hkDestroyDescriptorUpdateTemplate<o_DestroyDescriptorUpdateTemplateKHR>);
++        attach("vkUpdateDescriptorSetWithTemplate", o_UpdateDescriptorSetWithTemplate,
++               hkUpdateDescriptorSetWithTemplate<o_UpdateDescriptorSetWithTemplate>);
++        attach("vkUpdateDescriptorSetWithTemplateKHR", o_UpdateDescriptorSetWithTemplateKHR,
++               hkUpdateDescriptorSetWithTemplate<o_UpdateDescriptorSetWithTemplateKHR>);
++        attach("vkBeginCommandBuffer", o_BeginCommandBuffer, hkBeginCommandBuffer);
++        attach("vkCmdBindDescriptorSets", o_CmdBindDescriptorSets, hkCmdBindDescriptorSets);
++        attach("vkCmdPushDescriptorSet", o_CmdPushDescriptorSet, hkCmdPushDescriptorSet<o_CmdPushDescriptorSet>);
++        attach("vkCmdPushDescriptorSetKHR", o_CmdPushDescriptorSetKHR, hkCmdPushDescriptorSet<o_CmdPushDescriptorSetKHR>);
++        attach("vkCmdPushDescriptorSetWithTemplate", o_CmdPushDescriptorSetWithTemplate,
++               hkCmdPushDescriptorSetWithTemplate<o_CmdPushDescriptorSetWithTemplate>);
++        attach("vkCmdPushDescriptorSetWithTemplateKHR", o_CmdPushDescriptorSetWithTemplateKHR,
++               hkCmdPushDescriptorSetWithTemplate<o_CmdPushDescriptorSetWithTemplateKHR>);
++        attach("vkCmdDispatch", o_CmdDispatch, hkCmdDispatch);
++        attach("vkCmdDispatchIndirect", o_CmdDispatchIndirect, hkCmdDispatchIndirect);
++        attach("vkCmdDispatchBase", o_CmdDispatchBase, hkCmdDispatchBase<o_CmdDispatchBase>);
++        attach("vkCmdDispatchBaseKHR", o_CmdDispatchBaseKHR, hkCmdDispatchBase<o_CmdDispatchBaseKHR>);
++    }
+
+     if (auto result = DetourTransactionCommit(); result != NO_ERROR)
+         LOG_ERROR("Failed to hook, error code: {:X}", result);
+diff --git a/OptiScaler/hudfix/Hudfix_Vk.h b/OptiScaler/hudfix/Hudfix_Vk.h
+index 1e49c567..0dec7150 100644
+--- a/OptiScaler/hudfix/Hudfix_Vk.h
++++ b/OptiScaler/hudfix/Hudfix_Vk.h
+@@ -10,7 +10,9 @@
+ class Hudfix_Vk
+ {
+   public:
+-    static void HookDevice(VkDevice device);
++    static void HookDevice(VkDevice device, bool trackImageUsage = false);
++    static VkImageUsageFlags ImageUsage(VkDevice device, VkImage image);
++    static void ForgetDevice(VkDevice device);
+
+     static void UpscaleEnd(VkCommandBuffer cmdBuffer);
+     static void PresentStart();
 diff --git a/OptiScaler/inputs/FG/Streamline_Inputs.cpp b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
 index d296e1c2..6bad7eb8 100644
 --- a/OptiScaler/inputs/FG/Streamline_Inputs.cpp
@@ -729,7 +942,7 @@ index d296e1c2..6bad7eb8 100644
          res.validity = validity;
          res.frameIndex = frameIndex;
 +        res.streamlineFrameId = frameId;
- 
+
          state.currentVkFG->SetResource(&res);
      }
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
@@ -738,7 +951,7 @@ index 2580e900..326c5fde 100644
 +++ b/OptiScaler/menu/menu_common.cpp
 @@ -18,6 +18,8 @@
  #include <proxies/Streamline_Proxy.h>
- 
+
  #include <framegen/nvngx/Nvngx_FG.h>
 +#include <framegen/ffx/FSRFG_Vk.h>
 +#include <framegen/ffx/endfield-amd-bridge.h>
@@ -748,7 +961,7 @@ index 2580e900..326c5fde 100644
 @@ -5498,6 +5500,65 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
          {
              ScopedCard card { "FSR FG Settings" };
- 
+
 +            if (state.currentVkFG != nullptr)
 +            {
 +                const auto module = GetModuleHandleW(ENDFIELD_AMD_BRIDGE_MODULE);
@@ -816,15 +1029,15 @@ index b8caf9f4..5d105f79 100644
 --- a/OptiScaler/spoofing/Vulkan_Spoofing.cpp
 +++ b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
 @@ -6,6 +6,7 @@
- 
+
  #include <proxies/KernelBase_Proxy.h>
  #include <hooks/VulkanwDx12_Hooks.h>
 +#include <framegen/ffx/FSRFG_Vk.h>
- 
+
  #include <magic_enum.hpp>
- 
+
 @@ -537,6 +538,11 @@ struct VulkanDeviceFeatureState::Impl
- 
+
      VkPhysicalDeviceFeatures2 features2 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
      VkPhysicalDeviceVulkan12Features vulkan12Features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
 +    VkPhysicalDeviceVulkan11Features amdVulkan11Features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
@@ -843,7 +1056,7 @@ index b8caf9f4..5d105f79 100644
 +            cooperativeMatrixMaintenance1, computeShaderDerivatives, integerDotProduct, fifoLatestReady,
 +            amdVulkan11Features, amdStorage16, amdWorkgroup);
      }
- 
+
      bool CanUpgradeExtBufferDeviceAddress(VkPhysicalDevice physicalDevice)
 @@ -934,6 +941,26 @@ struct VulkanDeviceFeatureState::Impl
          EnableVulkan13Features(physicalDevice);
@@ -871,11 +1084,11 @@ index b8caf9f4..5d105f79 100644
 +        }
      }
  };
- 
+
 @@ -1234,6 +1261,9 @@ VkResult VulkanSpoofing::hkvkCreateDevice(VkPhysicalDevice physicalDevice, VkDev
          for (const auto* extension : ffxFeatureExtensions)
              addExtension(extension);
- 
+
 +        if (FSRFG_Vk::AmdBridgeRequested() && State::Instance().activeFgOutput == FGOutput::FSRFG)
 +            addExtension(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
 +
@@ -883,10 +1096,19 @@ index b8caf9f4..5d105f79 100644
          if (HasExtension(newExtensionList, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
              addExtension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
 diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-index d3c64489..8fbee66f 100644
+index d3c64489..eb738c0a 100644
 --- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
 +++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
-@@ -303,7 +303,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+@@ -7,6 +7,8 @@
+ #include "MathUtils.h"
+ #include <fsr4/FSR4DriverProviderVk.h>
+ #include <fsr4/FSR4Models.h>
++#include <framegen/ffx/FSRFG_Vk.h>
++#include <hudfix/Hudfix_Vk.h>
+
+ using namespace OptiMath;
+
+@@ -303,7 +305,9 @@ bool FFXFeatureVk::InitFFX(const NVSDK_NGX_Parameter* InParameters)
      auto& upscalerIndex =
          Config::Instance()->FfxUpscalerIndexFor(_customUpscaler != nullptr ? _customUpscaler->name : "");
      _name = "FSR";
@@ -894,9 +1116,48 @@ index d3c64489..8fbee66f 100644
 +    const auto& provider = versions.names[upscalerIndex.value_or_default()];
 +    parse_version(provider);
 +    LOG_INFO("Vulkan FFX upscaler created: {}", provider);
- 
+
      SetInit(true);
- 
+
+@@ -706,6 +710,26 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+         }
+     }
+
++    if (FSRFG_Vk::AmdBridgeRequested())
++    {
++        const auto describeImage = [this](const NVSDK_NGX_Resource_VK* resource)
++        {
++            if (resource == nullptr)
++                return std::string("missing");
++            const auto& view = resource->Resource.ImageViewInfo;
++            return std::format("{}x{} format={} usage={:X}", view.Width, view.Height,
++                               static_cast<uint32_t>(view.Format), Hudfix_Vk::ImageUsage(Device, view.Image));
++        };
++        auto inputs = std::format("render={} upscaled={} depth={} motion={}",
++                                  describeImage(paramColor), describeImage(paramOutput),
++                                  describeImage(paramDepth), describeImage(paramVelocity));
++        if (inputs != _lastEndfieldNrInputs)
++        {
++            LOG_INFO("Endfield Vulkan NR upscaler resources: {}", inputs);
++            _lastEndfieldNrInputs = std::move(inputs);
++        }
++    }
++
+     LOG_DEBUG("Dispatch!!");
+     auto result = _ffx->Dispatch(&_context, &params.header);
+
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
+index a7927979..e9a74a06 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
+@@ -26,6 +26,7 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+
+     // Last logged inputs of the driver provided FSR 4
+     std::string _lastFsr4Inputs;
++    std::string _lastEndfieldNrInputs;
+
+   protected:
+     bool InitFFX(const NVSDK_NGX_Parameter* InParameters);
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
 index 00000000..12537793
