@@ -49,6 +49,13 @@ void draw(reshade::api::effect_runtime*) {
         changed |= ImGui::Combo("Working resolution", &selected, names, 4);
         settings.modelPercent = percents[selected];
     }
+    if (ImGui::CollapsingHeader("NR reconstruction and depth")) {
+        for (const auto& control : endfield::pipelineChoices) {
+            int value = static_cast<int>(settings.*control.field);
+            changed |= ImGui::Combo(control.label, &value, control.items);
+            settings.*control.field = static_cast<uint32_t>(value);
+        }
+    }
     if (ImGui::CollapsingHeader("Adjust NR's look", ImGuiTreeNodeFlags_DefaultOpen)) {
         int style = static_cast<int>(settings.style);
         int stability = static_cast<int>(settings.detailStability);

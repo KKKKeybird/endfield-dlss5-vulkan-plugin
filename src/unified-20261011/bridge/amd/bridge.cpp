@@ -33,6 +33,8 @@ constexpr EndfieldAmdSettings defaults = [] {
         values.*control.field = control.initial;
     for (const auto& control : endfield::exposureControls)
         values.*control.field = control.initial;
+    for (const auto& control : endfield::pipelineChoices)
+        values.*control.field = control.initial;
     values.toggleKey = VK_F6;
     values.screenshotKey = VK_F5;
     return values;
@@ -141,7 +143,8 @@ bool sameLook(const EndfieldAmdSettings& lhs, const EndfieldAmdSettings& rhs) {
     return lhs.intensity == rhs.intensity && lhs.localTone == rhs.localTone &&
         lhs.localStructure == rhs.localStructure && lhs.characterMask == rhs.characterMask &&
         lhs.style == rhs.style && lhs.skinStructure == rhs.skinStructure &&
-        lhs.independentSkin == rhs.independentSkin && lhs.detailStability == rhs.detailStability;
+        lhs.independentSkin == rhs.independentSkin && lhs.detailStability == rhs.detailStability &&
+        endfield::pipelineChoicesEqual(lhs, rhs);
 }
 
 void loadSettings() {
@@ -170,6 +173,8 @@ void loadSettings() {
         if (settings.screenshotKey == settings.toggleKey)
             settings.screenshotKey = 0;
         readScreenshotDirectory(path, settings);
+        for (const auto& control : endfield::pipelineChoices)
+            settings.*control.field = readChoice(path, control.key, control.initial, control.maximum);
         for (const auto& control : endfield::lookControls)
             settings.*control.field = std::clamp(readSetting(path, control.key, control.initial),
                                                 control.minimum, control.maximum);
@@ -216,6 +221,7 @@ bool saveSettings() noexcept {
             }
         };
         writeControls(endfield::lookControls);
+        writeControls(endfield::pipelineChoices);
         writeControls(endfield::exposureChoices);
         writeControls(endfield::exposureControls);
         file.close();
@@ -541,8 +547,13 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
                                                                   sizeof(value->screenshotDirectory)));
     if (terminator)
         setScreenshotDirectory(next, {value->screenshotDirectory, terminator});
+    for (const auto& control : endfield::pipelineChoices) {
+        const auto input = value->*control.field;
+        next.*control.field = input <= control.maximum ? input : control.initial;
+    }
     const bool changed = next.toggleKey != settings.toggleKey || next.screenshotKey != settings.screenshotKey ||
         std::strcmp(next.screenshotDirectory, settings.screenshotDirectory) != 0 ||
+        !endfield::pipelineChoicesEqual(next, settings) ||
         next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
         next.renderPasses != settings.renderPasses || next.upscaledPasses != settings.upscaledPasses ||
         next.presentPasses != settings.presentPasses ||
@@ -686,6 +697,7 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         look.look_halo = s.lookHalo;
         look.look_halo_bright = s.lookHaloBright;
         look.feed_mode = s.feedMode;
+        look.look_upsample = s.lookUpsample;
         look.norm_governor = s.normGovernor;
         look.norm_cut_aware = s.normCutAware != 0;
         look.norm_slew_stops = s.normSlewStops;
@@ -758,7 +770,7 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
                 engine.depth.usage = frame->depthUsage;
                 engine.depth_x = static_cast<uint32_t>(frame->depthOffset.x);
                 engine.depth_y = static_cast<uint32_t>(frame->depthOffset.y);
-                engine.depth_inverted = frame->depthInverted != 0;
+                engine.depth_inverted = s.depthMode == 0 ? frame->depthInverted != 0 : s.depthMode == 2;
                 engine.reset = reset;
                 applied += runtime.record_engine(cmd,engine,controls).frame.applied;
                 return;

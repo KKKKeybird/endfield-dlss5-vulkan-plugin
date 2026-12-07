@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 13u
+#define ENDFIELD_AMD_BRIDGE_ABI 14u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 #define ENDFIELD_AMD_MAX_PASSES 4u
@@ -133,6 +133,8 @@ typedef struct EndfieldAmdSettings {
     uint32_t toggleKey;
     uint32_t screenshotKey;
     char screenshotDirectory[ENDFIELD_AMD_SCREENSHOT_DIR_CAPACITY]; // UTF-8, relative to the game directory.
+    uint32_t depthMode; // 0 game flag, 1 normal, 2 inverted.
+    uint32_t lookUpsample; // RenoDX NRLookUpsample, 0..3.
 } EndfieldAmdSettings;
 
 typedef struct EndfieldAmdBridgeApi {

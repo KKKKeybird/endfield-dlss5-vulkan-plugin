@@ -21,6 +21,29 @@ struct ExposureChoice {
     const char* items;
 };
 
+struct PipelineChoice {
+    uint32_t EndfieldAmdSettings::*field;
+    const wchar_t* key;
+    const char* label;
+    uint32_t initial;
+    uint32_t maximum;
+    const char* items;
+};
+
+inline constexpr PipelineChoice pipelineChoices[] = {
+    {&EndfieldAmdSettings::depthMode, L"NRDepthMode", "Depth convention",
+     0, 2, "Game flag\0Normal\0Inverted\0"},
+    {&EndfieldAmdSettings::lookUpsample, L"NRLookUpsample", "NR reconstruction",
+     0, 3, "Auto\0Edge-aware\0Classic\0Edge-aware area\0"},
+};
+
+template<class T>
+bool pipelineChoicesEqual(const T& lhs, const T& rhs) {
+    for (const auto& control : pipelineChoices)
+        if (lhs.*control.field != rhs.*control.field) return false;
+    return true;
+}
+
 inline constexpr ExposureChoice exposureChoices[] = {
     {&EndfieldAmdSettings::feedMode, L"NRFeedMode", "Brightness source", 0, 2, "Auto\0Frame meter (v1)\0Game exposure (v2)\0"},
     {&EndfieldAmdSettings::normGovernor, L"NRNormGovernor", "Exposure stabilization", 2, 2, "Off\0Slew\0Stable\0"},

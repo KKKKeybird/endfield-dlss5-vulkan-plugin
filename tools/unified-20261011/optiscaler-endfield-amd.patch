@@ -914,17 +914,17 @@ index 209c299c..76ccd88c 100644
      void DestroyFGContext() override final;
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
-index 00000000..53f62344
+index 00000000..54d2ed1e
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,170 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
 +#include <stdint.h>
 +#include <vulkan/vulkan.h>
 +
-+#define ENDFIELD_AMD_BRIDGE_ABI 13u
++#define ENDFIELD_AMD_BRIDGE_ABI 14u
 +#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 +#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 +#define ENDFIELD_AMD_MAX_PASSES 4u
@@ -1053,6 +1053,8 @@ index 00000000..53f62344
 +    uint32_t toggleKey;
 +    uint32_t screenshotKey;
 +    char screenshotDirectory[ENDFIELD_AMD_SCREENSHOT_DIR_CAPACITY]; // UTF-8, relative to the game directory.
++    uint32_t depthMode; // 0 game flag, 1 normal, 2 inverted.
++    uint32_t lookUpsample; // RenoDX NRLookUpsample, 0..3.
 +} EndfieldAmdSettings;
 +
 +typedef struct EndfieldAmdBridgeApi {
@@ -1262,10 +1264,10 @@ index 00000000..426046fd
 +}
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-look.hpp b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
 new file mode 100644
-index 00000000..94b00082
+index 00000000..7b150cdc
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,93 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include "endfield-amd-bridge.h"
@@ -1288,6 +1290,29 @@ index 00000000..94b00082
 +    uint32_t maximum;
 +    const char* items;
 +};
++
++struct PipelineChoice {
++    uint32_t EndfieldAmdSettings::*field;
++    const wchar_t* key;
++    const char* label;
++    uint32_t initial;
++    uint32_t maximum;
++    const char* items;
++};
++
++inline constexpr PipelineChoice pipelineChoices[] = {
++    {&EndfieldAmdSettings::depthMode, L"NRDepthMode", "Depth convention",
++     0, 2, "Game flag\0Normal\0Inverted\0"},
++    {&EndfieldAmdSettings::lookUpsample, L"NRLookUpsample", "NR reconstruction",
++     0, 3, "Auto\0Edge-aware\0Classic\0Edge-aware area\0"},
++};
++
++template<class T>
++bool pipelineChoicesEqual(const T& lhs, const T& rhs) {
++    for (const auto& control : pipelineChoices)
++        if (lhs.*control.field != rhs.*control.field) return false;
++    return true;
++}
 +
 +inline constexpr ExposureChoice exposureChoices[] = {
 +    {&EndfieldAmdSettings::feedMode, L"NRFeedMode", "Brightness source", 0, 2, "Auto\0Frame meter (v1)\0Game exposure (v2)\0"},
@@ -1924,7 +1949,7 @@ index d296e1c2..6bad7eb8 100644
          state.currentVkFG->SetResource(&res);
      }
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
-index 2580e900..4cf97570 100644
+index 2580e900..f1442a0f 100644
 --- a/OptiScaler/menu/menu_common.cpp
 +++ b/OptiScaler/menu/menu_common.cpp
 @@ -18,6 +18,9 @@
@@ -1945,7 +1970,7 @@ index 2580e900..4cf97570 100644
  #include <imgui/ImGuiNotify.hpp>
  #include <imgui/imgui_impl_win32.h>
  #include <imgui/imgui_impl_uwp.h>
-@@ -5498,6 +5502,111 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
+@@ -5498,6 +5502,124 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
          {
              ScopedCard card { "FSR FG Settings" };
 
@@ -2034,6 +2059,19 @@ index 2580e900..4cf97570 100644
 +                        ImGui::TreePop();
 +                    }
 +                    changed |= endfield::EditCaptureSettings(settings);
++                    if (ImGui::TreeNode("NR reconstruction and depth"))
++                    {
++                        for (const auto& control : endfield::pipelineChoices)
++                        {
++                            int value = static_cast<int>(settings.*control.field);
++                            if (ImGui::Combo(control.label, &value, control.items))
++                            {
++                                settings.*control.field = static_cast<uint32_t>(value);
++                                changed = true;
++                            }
++                        }
++                        ImGui::TreePop();
++                    }
 +                    ImGui::EndDisabled();
 +                    if (changed)
 +                    {
