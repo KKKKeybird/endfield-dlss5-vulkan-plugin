@@ -26,9 +26,10 @@ void main() {
         if (inside && uiDifference > 2.5/255.0) atomicAdd(diff.count,1);
         return;
     }
-    float disagreement = float(diff.count)/(float(pc.rect.z)*float(pc.rect.w));
-    float sceneWeight = 1.0-smoothstep(0.15,0.25,disagreement);
-    if (!inside || sceneWeight == 0.0) {
+    // Reject a mismatched pair, but keep the original Yukikaze blend at full
+    // strength on accepted frames. UI coverage must not modulate the whole scene.
+    bool accepted = diff.count < uint(pc.rect.z)*uint(pc.rect.w)/4u;
+    if (!inside || !accepted) {
         imageStore(enhanced,p,clean);
         imageStore(composed,p,present);
         return;
@@ -39,7 +40,6 @@ void main() {
     const float uiFade = 0.25;
     float uiWeight = clamp(1.0-uiDifference/uiFade,0.0,1.0);
     vec4 neural = imageLoad(enhanced,p);
-    vec3 edit = (neural.rgb-clean.rgb)*sceneWeight;
-    imageStore(enhanced,p,vec4(clean.rgb+edit,neural.a));
+    vec3 edit = neural.rgb-clean.rgb;
     imageStore(composed,p,vec4(clamp(present.rgb+edit*uiWeight,0.0,1.0),present.a));
 }
