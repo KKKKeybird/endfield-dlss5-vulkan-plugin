@@ -36,7 +36,7 @@ function Invoke-BuildTool([string]$program,[string[]]$arguments) {
 Invoke-BuildTool $Glslang @('-V','--target-env','vulkan1.2',"$amd/composite.comp",'-o',"$out/endfield-amd-composite.spv")
 Invoke-BuildTool $Compiler ($common + $defs + @('-c',"$core/nr_runtime.cpp",'-o',"$out/nr_runtime.o"))
 Invoke-BuildTool $Compiler ($common + @('-shared','-static',"$amd/bridge.cpp","$out/nr_runtime.o",
-    "$core/nr_native_plan.cpp","$core/nr_renodx.cpp",$lib,'-lpsapi','-o',"$out/endfield-amd-bridge.asi"))
+    "$core/nr_native_plan.cpp","$core/nr_renodx.cpp",$lib,'-lpsapi','-lole32','-luuid','-lwindowscodecs','-o',"$out/endfield-amd-bridge.asi"))
 Invoke-BuildTool $Compiler ($common + @('-static',"$amd/smoke.cpp",$lib,'-lpsapi','-o',"$out/endfield-amd-smoke.exe"))
 $unified = Join-Path $repository 'src/unified-20261011'
 $reshade = Join-Path $unified 'mfg/deps/reshade'

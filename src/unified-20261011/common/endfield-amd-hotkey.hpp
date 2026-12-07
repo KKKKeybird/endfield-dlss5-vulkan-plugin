@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "endfield-amd-bridge.h"
 #include <windows.h>
-#include <imgui.h>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -100,25 +100,28 @@ inline uint32_t VkFromImGuiKey(ImGuiKey key) {
   }
 }
 
-inline bool EditToggleHotkey(uint32_t& virtualKey) {
-    static bool capturing = false;
-    static int lastFrame = -1;
+inline bool EditHotkey(const char* name, uint32_t& virtualKey, uint32_t otherKey,
+                       bool& capturing, int& lastFrame) {
+    ImGui::PushID(name);
     const int frame = ImGui::GetFrameCount();
     if (frame != lastFrame + 1)
         capturing = false;
     lastFrame = frame;
 
-    ImGui::TextUnformatted("NR toggle key");
+    ImGui::TextUnformatted(name);
     ImGui::SameLine();
     const std::string label = (capturing ? "Press a key (Esc cancels)" :
                               virtualKey == 0 ? "Off" : VirtualKeyName(virtualKey)) +
                               std::string("###EndfieldNRToggleKey");
     if (ImGui::Button(label.c_str())) {
         capturing = !capturing;
+        ImGui::PopID();
         return false;
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Disable##EndfieldNRToggleKey")) {
+    const bool disable = ImGui::SmallButton("Disable");
+    ImGui::PopID();
+    if (disable) {
         capturing = false;
         const bool changed = virtualKey != 0;
         virtualKey = 0;
@@ -133,7 +136,7 @@ inline bool EditToggleHotkey(uint32_t& virtualKey) {
     for (int index = ImGuiKey_NamedKey_BEGIN; index < ImGuiKey_NamedKey_END; ++index) {
         const auto key = static_cast<ImGuiKey>(index);
         const auto code = VkFromImGuiKey(key);
-        if (code != 0 && ImGui::IsKeyPressed(key, false)) {
+        if (code != 0 && code != otherKey && ImGui::IsKeyPressed(key, false)) {
             capturing = false;
             const bool changed = virtualKey != code;
             virtualKey = code;
@@ -141,5 +144,25 @@ inline bool EditToggleHotkey(uint32_t& virtualKey) {
         }
     }
     return false;
+}
+
+inline bool EditCaptureSettings(EndfieldAmdSettings& settings) {
+    static bool toggleCapture = false;
+    static bool screenshotCapture = false;
+    static int lastToggleFrame = -1;
+    static int lastScreenshotFrame = -1;
+    bool changed = EditHotkey("NR toggle key", settings.toggleKey, settings.screenshotKey,
+                              toggleCapture, lastToggleFrame);
+    if (toggleCapture)
+        screenshotCapture = false;
+    changed |= EditHotkey("Screenshot key", settings.screenshotKey, settings.toggleKey,
+                          screenshotCapture, lastScreenshotFrame);
+    if (screenshotCapture)
+        toggleCapture = false;
+    changed |= ImGui::InputText("Screenshot folder", settings.screenshotDirectory,
+                                sizeof(settings.screenshotDirectory),
+                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::TextDisabled("Default: DLSS5 Screenshots in the game folder");
+    return changed;
 }
 }

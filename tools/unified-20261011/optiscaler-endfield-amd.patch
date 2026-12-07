@@ -59,7 +59,7 @@ index 3d53f80b..9f7363b9 100644
 
      std::vector<ExtraQueue> _extraQueues;
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..8d889339 100644
+index d1e49c0f..4c348314 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -1,12 +1,122 @@
@@ -250,12 +250,45 @@ index d1e49c0f..8d889339 100644
      *pSwapchain = _swapchain;
 
      return true;
-@@ -384,25 +531,23 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
-         else
+@@ -369,40 +516,46 @@ VkResult FSRFG_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentI
+     }
+
+     VkSemaphore prepared = VK_NULL_HANDLE;
+-
+-    if (IsActive() && !IsPaused())
+     {
+         OwnedLockGuard lock(Mutex, 2);
+-
+-        // Game stopped sending new frames, menus and such
+-        if ((_fgFramePresentId - _lastFGFramePresentId) > 3 && IsActive() && !_waitingNewFrameData)
++        CollectAmdScreenshot();
++        _amdScreenshotRequested = AmdBridgeRequested() && ConnectAmdBridge() &&
++                                  _amdBridge->takeScreenshotRequest();
++        if (IsActive() && !IsPaused())
          {
-             _fgFramePresentId++;
+-            LOG_DEBUG("Pausing FG");
+-            Deactivate();
+-            _waitingNewFrameData = true;
++            // Game stopped sending new frames, menus and such
++            if ((_fgFramePresentId - _lastFGFramePresentId) > 3 && IsActive() && !_waitingNewFrameData)
++            {
++                LOG_DEBUG("Pausing FG");
++                Deactivate();
++                _waitingNewFrameData = true;
++            }
++            else
++            {
++                _fgFramePresentId++;
++                prepared = Dispatch(pPresentInfo, queue == _gameQueue);
++            }
+         }
+-        else
++        if (_amdScreenshotRequested)
+         {
+-            _fgFramePresentId++;
 -            prepared = Dispatch(pPresentInfo);
-+            prepared = Dispatch(pPresentInfo, queue == _gameQueue);
++            _amdScreenshotRequested = false;
++            LOG_WARN("Endfield AMD: screenshot requires an active SDR FSR-FG frame and an available readback");
          }
      }
 
@@ -286,7 +319,7 @@ index d1e49c0f..8d889339 100644
 
      // Enshrouded treats VK_ERROR_OUT_OF_DATE_KHR from acquire as fatal, suboptimal asks for a new swapchain
      if (_swapchainOutdated && result == VK_SUCCESS)
-@@ -421,7 +566,25 @@ void FSRFG_Vk::ReleaseSwapchainContext()
+@@ -421,7 +574,37 @@ void FSRFG_Vk::ReleaseSwapchainContext()
  {
      OwnedLockGuard lock(Mutex, 1);
 
@@ -303,6 +336,18 @@ index d1e49c0f..8d889339 100644
 +        _amdModelPercent = 0;
 +    }
 +    _amdReset = true;
++    if (_amdScreenshotFence != VK_NULL_HANDLE)
++    {
++        const auto result = vkWaitForFences(_device, 1, &_amdScreenshotFence, VK_TRUE, 1'000'000'000);
++        if (result == VK_SUCCESS)
++            CollectAmdScreenshot();
++        else if (result == VK_ERROR_DEVICE_LOST)
++            _amdScreenshotFence = VK_NULL_HANDLE;
++        else
++            LOG_ERROR("Endfield AMD: screenshot readback still in flight at swapchain release");
++    }
++    if (_amdScreenshotFence == VK_NULL_HANDLE)
++        _amdScreenshot.release(_device);
 +    _amdTransferImages = false;
      DestroyFGContext();
 +    for (auto& frame : _amdSubmittedFrames)
@@ -312,7 +357,20 @@ index d1e49c0f..8d889339 100644
 
      if (_swapChainContext != nullptr)
      {
-@@ -573,6 +736,9 @@ void FSRFG_Vk::CreateContext()
+@@ -467,6 +650,12 @@ bool FSRFG_Vk::ReleaseSwapchain(HWND hwnd)
+ bool FSRFG_Vk::Shutdown()
+ {
+     ReleaseSwapchainContext();
++    if (_amdScreenshotFence != VK_NULL_HANDLE)
++    {
++        // A timeout leaves the readback owned by the device until it is destroyed.
++        _amdScreenshot = {};
++        _amdScreenshotFence = VK_NULL_HANDLE;
++    }
+     DestroyCommandBuffers();
+
+     // The presents waiting for these are done after ReleaseSwapchainContext
+@@ -573,6 +762,9 @@ void FSRFG_Vk::CreateContext()
          override.versionId = state.ffxFGVersionIds[index];
          _version.parse_version(state.ffxFGVersionNames[index]);
 
@@ -322,7 +380,7 @@ index d1e49c0f..8d889339 100644
          override.header.pNext = createFg.header.pNext;
          createFg.header.pNext = &override.header;
      }
-@@ -591,7 +757,8 @@ void FSRFG_Vk::CreateContext()
+@@ -591,7 +783,8 @@ void FSRFG_Vk::CreateContext()
          result = _ffx->CreateContext(&_fgContext, &createFg.header, nullptr);
      }
 
@@ -332,7 +390,7 @@ index d1e49c0f..8d889339 100644
 
      _contextFlags = flags;
      _isActive = result == FFX_API_RETURN_OK;
-@@ -658,8 +825,16 @@ void FSRFG_Vk::QueryVersions()
+@@ -658,8 +851,16 @@ void FSRFG_Vk::QueryVersions()
 
      void* deviceContext = _device != VK_NULL_HANDLE ? &backendDesc.vkDevice : nullptr;
 
@@ -351,7 +409,7 @@ index d1e49c0f..8d889339 100644
 
      auto config = Config::Instance();
 
-@@ -718,6 +893,7 @@ void FSRFG_Vk::Activate()
+@@ -718,6 +919,7 @@ void FSRFG_Vk::Activate()
      {
          _isActive = true;
          _lastDispatchedFrame = 0;
@@ -359,7 +417,7 @@ index d1e49c0f..8d889339 100644
      }
  }
 
-@@ -727,7 +903,10 @@ void FSRFG_Vk::Deactivate()
+@@ -727,7 +929,10 @@ void FSRFG_Vk::Deactivate()
          return;
 
      if (_fgContext == nullptr || ConfigureEnabled(false) == FFX_API_RETURN_OK)
@@ -370,10 +428,54 @@ index d1e49c0f..8d889339 100644
  }
 
  void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
-@@ -795,13 +974,216 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +1000,243 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
 
++bool FSRFG_Vk::ConnectAmdBridge()
++{
++    if (_amdBridge != nullptr)
++        return true;
++    const auto module = GetModuleHandleW(ENDFIELD_AMD_BRIDGE_MODULE);
++    const auto query = module == nullptr ? nullptr :
++        reinterpret_cast<PFN_EndfieldAmdBridgeGetApi>(GetProcAddress(module, ENDFIELD_AMD_BRIDGE_EXPORT));
++    if (query == nullptr)
++        return false;
++    const auto* api = query(ENDFIELD_AMD_BRIDGE_ABI, sizeof(EndfieldAmdBridgeApi));
++    if (api == nullptr || api->version != ENDFIELD_AMD_BRIDGE_ABI || api->size != sizeof(*api) ||
++        !api->create || !api->record || !api->reset || !api->destroy || !api->getSettings ||
++        !api->takeScreenshotRequest || !api->queueScreenshot)
++        return false;
++    _amdBridge = api;
++    LOG_INFO("Endfield AMD Bridge V{} connected to native FSR-FG", api->version);
++    return true;
++}
++
++VkImage FSRFG_Vk::AmdRealImage(const VkPresentInfoKHR* present)
++{
++    if (present->swapchainCount != 1 || !present->pSwapchains ||
++        present->pSwapchains[0] != _swapchain || !present->pImageIndices)
++        return VK_NULL_HANDLE;
++    const auto index = present->pImageIndices[0];
++    uint32_t count = 0;
++    if (GetSwapchainImages(_device, _swapchain, &count, nullptr) != VK_SUCCESS || index >= count)
++        return VK_NULL_HANDLE;
++    std::vector<VkImage> images(count);
++    if (GetSwapchainImages(_device, _swapchain, &count, images.data()) != VK_SUCCESS || index >= count)
++        return VK_NULL_HANDLE;
++    return images[index];
++}
++
++void FSRFG_Vk::CollectAmdScreenshot()
++{
++    if (_amdScreenshotFence == VK_NULL_HANDLE || vkGetFenceStatus(_device, _amdScreenshotFence) != VK_SUCCESS)
++        return;
++
++    _amdScreenshotFence = VK_NULL_HANDLE;
++    if (!_amdBridge->queueScreenshot(_amdScreenshot.pixels, _amdScreenshot.extent, _amdScreenshot.format))
++        LOG_WARN("Endfield AMD: screenshot encoder busy or unavailable");
++}
++
 +bool FSRFG_Vk::WaitForAmdBridge()
 +{
 +    if (!_amdWorkPending)
@@ -422,20 +524,8 @@ index d1e49c0f..8d889339 100644
 +        return;
 +    }
 +
-+    if (_amdBridge == nullptr)
-+    {
-+        const auto module = GetModuleHandleW(ENDFIELD_AMD_BRIDGE_MODULE);
-+        const auto query = module == nullptr ? nullptr :
-+            reinterpret_cast<PFN_EndfieldAmdBridgeGetApi>(GetProcAddress(module, ENDFIELD_AMD_BRIDGE_EXPORT));
-+        if (query == nullptr)
-+            return;
-+        const auto* api = query(ENDFIELD_AMD_BRIDGE_ABI, sizeof(EndfieldAmdBridgeApi));
-+        if (api == nullptr || api->version != ENDFIELD_AMD_BRIDGE_ABI || api->size != sizeof(*api) ||
-+            !api->create || !api->record || !api->reset || !api->destroy || !api->getSettings)
-+            return;
-+        _amdBridge = api;
-+        LOG_INFO("Endfield AMD Bridge V{} connected to native FSR-FG", api->version);
-+    }
++    if (!ConnectAmdBridge())
++        return;
 +
 +    EndfieldAmdSettings settings {};
 +    _amdBridge->getSettings(&settings);
@@ -489,13 +579,8 @@ index d1e49c0f..8d889339 100644
 +        _amdSceneExtent = region.extent;
 +    }
 +
-+    uint32_t count = 0;
-+    if (GetSwapchainImages(_device, _swapchain, &count, nullptr) != VK_SUCCESS ||
-+        count == 0 || present->pImageIndices[0] >= count)
-+        return;
-+    std::vector<VkImage> images(count);
-+    if (GetSwapchainImages(_device, _swapchain, &count, images.data()) != VK_SUCCESS ||
-+        present->pImageIndices[0] >= count)
++    const auto realImage = AmdRealImage(present);
++    if (!realImage)
 +        return;
 +
 +    EndfieldAmdFrame frame {};
@@ -503,7 +588,7 @@ index d1e49c0f..8d889339 100644
 +    frame.swapchainGeneration = _amdSwapchainGeneration;
 +    frame.imageIndex = present->pImageIndices[0];
 +    frame.commandBuffer = cmd;
-+    frame.realColor = images[frame.imageIndex];
++    frame.realColor = realImage;
 +    frame.realLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 +    frame.hudlessColor = hudless.image;
 +    frame.hudlessLayout = hudless.layout;
@@ -588,7 +673,19 @@ index d1e49c0f..8d889339 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1267,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -844,6 +1279,11 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+     if (cmdBuffer == VK_NULL_HANDLE)
+         return VK_NULL_HANDLE;
+
++    // BeginCommandBuffer may have waited for the pending screenshot fence.
++    // Collect it before QueueSubmit resets that fence for this frame.
++    if (_amdScreenshotFence == _fence[fIndex])
++        CollectAmdScreenshot();
++
+     const auto unblended = UnblendUi(cmdBuffer, fIndex);
+
+     ffxConfigureDescFrameGeneration fgConfig {};
+@@ -885,7 +1325,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      _hudlessInCopy[fIndex] = false;
 
@@ -598,7 +695,7 @@ index d1e49c0f..8d889339 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1304,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1362,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
 
@@ -639,7 +736,7 @@ index d1e49c0f..8d889339 100644
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1348,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1406,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -655,7 +752,7 @@ index d1e49c0f..8d889339 100644
 
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1404,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,9 +1462,22 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
 
@@ -670,7 +767,15 @@ index d1e49c0f..8d889339 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
 
-@@ -1001,10 +1434,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
++    const bool captured = _amdScreenshotRequested && _amdScreenshotFence == VK_NULL_HANDLE &&
++        _amdTransferImages && onGameQueue && !IsHdr() &&
++        _amdScreenshot.record(_physicalDevice, _device, cmdBuffer, AmdRealImage(pPresentInfo),
++                              VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, _swapchainExtent, _swapchainFormat);
++
+     vkEndCommandBuffer(cmdBuffer);
+
+     // The game's copies can be on another queue, its present semaphores order them before the prepare.
+@@ -1001,10 +1497,29 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
 
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -684,6 +789,11 @@ index d1e49c0f..8d889339 100644
          return VK_NULL_HANDLE;
      }
 
++    if (captured)
++    {
++        _amdScreenshotFence = _fence[fIndex];
++        _amdScreenshotRequested = false;
++    }
 +    if (_amdSession != nullptr)
 +    {
 +        _amdWorkPending = true; // A bypass can still contain private scratch commands.
@@ -695,7 +805,7 @@ index d1e49c0f..8d889339 100644
      UiUnblendSubmitted(fIndex, unblended);
 
      return _preparedSemaphore[fIndex];
-@@ -1038,11 +1485,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1038,11 +1553,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
      {
          LOG_WARN("Cancel dispatch, frameID: {}", params->frameID);
          params->numGeneratedFrames = 0;
@@ -726,18 +836,19 @@ index d1e49c0f..8d889339 100644
 
  void FSRFG_Vk::DispatchHudShaders(ffxDispatchDescFrameGeneration* params)
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.h b/OptiScaler/framegen/ffx/FSRFG_Vk.h
-index 209c299c..d8ca1f4f 100644
+index 209c299c..76ccd88c 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.h
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.h
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,8 @@
  #include <proxies/FfxApi_Proxy.h>
  #include <shaders/hud_copy/HudCopy_Vk.h>
  #include <shaders/hudless_compare_compute/HCC_Vk.h>
 +#include "endfield-amd-bridge.h"
++#include "endfield-amd-readback.hpp"
 
  // FSR 3.1 FG from the FFX SDK 1.1.4, the last one with Vulkan support,
  // or ML FG (FSR 4) with its swapchain from the AMD Vulkan driver
-@@ -15,6 +16,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -15,6 +17,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
          PresentQueue,
          ImageAcquireQueue,
          AsyncComputeQueue,
@@ -745,7 +856,7 @@ index 209c299c..d8ca1f4f 100644
      };
 
      ffxContext _swapChainContext = nullptr;
-@@ -64,6 +66,27 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -64,6 +67,35 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
 
      // Signaled by the prepare after the game's present semaphores, the present waits for it
      VkSemaphore _preparedSemaphore[BUFFER_COUNT] {};
@@ -766,6 +877,14 @@ index 209c299c..d8ca1f4f 100644
 +    uint32_t _amdValidDispatches = 0;
 +    std::string_view _amdLastWaitingReason {};
 +
++    endfield::ScreenshotReadback _amdScreenshot;
++    VkFence _amdScreenshotFence = VK_NULL_HANDLE;
++    bool _amdScreenshotRequested = false;
++
++    bool ConnectAmdBridge();
++    VkImage AmdRealImage(const VkPresentInfoKHR* present);
++    void CollectAmdScreenshot();
++
 +    bool WaitForAmdBridge();
 +    void RecordAmdBridge(VkCommandBuffer cmd, const VkPresentInfoKHR* present, const VkFGResource& hudless,
 +                         const VkFGResource& motion, const VkFGResource& depth,
@@ -773,7 +892,7 @@ index 209c299c..d8ca1f4f 100644
 
      void CreateContext();
      void QueryVersions();
-@@ -73,7 +96,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -73,7 +105,7 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
      ffxReturnCode_t ConfigureEnabled(bool enabled);
      void ConfigureFramePaceTuning();
 
@@ -782,7 +901,7 @@ index 209c299c..d8ca1f4f 100644
      ffxReturnCode_t DispatchCallback(ffxDispatchDescFrameGeneration* params);
      void DispatchHudShaders(ffxDispatchDescFrameGeneration* params);
      VkImageView PresentView(VkImage image);
-@@ -87,6 +110,10 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
+@@ -87,6 +119,10 @@ class FSRFG_Vk : public virtual IFGFeature_Vk
      feature_version Version() override final { return _version; }
 
      bool Present() override final;
@@ -795,20 +914,21 @@ index 209c299c..d8ca1f4f 100644
      void DestroyFGContext() override final;
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
-index 00000000..3ac09817
+index 00000000..53f62344
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,168 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
 +#include <stdint.h>
 +#include <vulkan/vulkan.h>
 +
-+#define ENDFIELD_AMD_BRIDGE_ABI 12u
++#define ENDFIELD_AMD_BRIDGE_ABI 13u
 +#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 +#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 +#define ENDFIELD_AMD_MAX_PASSES 4u
++#define ENDFIELD_AMD_SCREENSHOT_DIR_CAPACITY 1024u
 +
 +#ifdef __cplusplus
 +extern "C" {
@@ -931,6 +1051,8 @@ index 00000000..3ac09817
 +    float prepContrast;
 +    float prepSaturation;
 +    uint32_t toggleKey;
++    uint32_t screenshotKey;
++    char screenshotDirectory[ENDFIELD_AMD_SCREENSHOT_DIR_CAPACITY]; // UTF-8, relative to the game directory.
 +} EndfieldAmdSettings;
 +
 +typedef struct EndfieldAmdBridgeApi {
@@ -952,7 +1074,10 @@ index 00000000..3ac09817
 +    void (VKAPI_PTR *getSettings)(EndfieldAmdSettings*);
 +    void (VKAPI_PTR *setSettings)(const EndfieldAmdSettings*);
 +    void (VKAPI_PTR *getStatus)(char*, uint32_t);
-+    void (VKAPI_PTR *pollToggleKey)(VkBool32 menuVisible);
++    void (VKAPI_PTR *pollHotkeys)(VkBool32 menuVisible);
++    VkBool32 (VKAPI_PTR *takeScreenshotRequest)(void);
++    // The pixel data is copied before returning. Encoding uses a background worker.
++    VkBool32 (VKAPI_PTR *queueScreenshot)(const void* pixels, VkExtent2D extent, VkFormat format);
 +    void (VKAPI_PTR *setReShadeMenuVisible)(VkBool32);
 +} EndfieldAmdBridgeApi;
 +
@@ -963,15 +1088,15 @@ index 00000000..3ac09817
 +#endif
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-hotkey.hpp b/OptiScaler/framegen/ffx/endfield-amd-hotkey.hpp
 new file mode 100644
-index 00000000..4d72b35e
+index 00000000..426046fd
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-hotkey.hpp
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,168 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
++#include "endfield-amd-bridge.h"
 +#include <windows.h>
-+#include <imgui.h>
 +#include <cstdint>
 +#include <cstdio>
 +#include <string>
@@ -1069,25 +1194,28 @@ index 00000000..4d72b35e
 +  }
 +}
 +
-+inline bool EditToggleHotkey(uint32_t& virtualKey) {
-+    static bool capturing = false;
-+    static int lastFrame = -1;
++inline bool EditHotkey(const char* name, uint32_t& virtualKey, uint32_t otherKey,
++                       bool& capturing, int& lastFrame) {
++    ImGui::PushID(name);
 +    const int frame = ImGui::GetFrameCount();
 +    if (frame != lastFrame + 1)
 +        capturing = false;
 +    lastFrame = frame;
 +
-+    ImGui::TextUnformatted("NR toggle key");
++    ImGui::TextUnformatted(name);
 +    ImGui::SameLine();
 +    const std::string label = (capturing ? "Press a key (Esc cancels)" :
 +                              virtualKey == 0 ? "Off" : VirtualKeyName(virtualKey)) +
 +                              std::string("###EndfieldNRToggleKey");
 +    if (ImGui::Button(label.c_str())) {
 +        capturing = !capturing;
++        ImGui::PopID();
 +        return false;
 +    }
 +    ImGui::SameLine();
-+    if (ImGui::SmallButton("Disable##EndfieldNRToggleKey")) {
++    const bool disable = ImGui::SmallButton("Disable");
++    ImGui::PopID();
++    if (disable) {
 +        capturing = false;
 +        const bool changed = virtualKey != 0;
 +        virtualKey = 0;
@@ -1102,7 +1230,7 @@ index 00000000..4d72b35e
 +    for (int index = ImGuiKey_NamedKey_BEGIN; index < ImGuiKey_NamedKey_END; ++index) {
 +        const auto key = static_cast<ImGuiKey>(index);
 +        const auto code = VkFromImGuiKey(key);
-+        if (code != 0 && ImGui::IsKeyPressed(key, false)) {
++        if (code != 0 && code != otherKey && ImGui::IsKeyPressed(key, false)) {
 +            capturing = false;
 +            const bool changed = virtualKey != code;
 +            virtualKey = code;
@@ -1110,6 +1238,26 @@ index 00000000..4d72b35e
 +        }
 +    }
 +    return false;
++}
++
++inline bool EditCaptureSettings(EndfieldAmdSettings& settings) {
++    static bool toggleCapture = false;
++    static bool screenshotCapture = false;
++    static int lastToggleFrame = -1;
++    static int lastScreenshotFrame = -1;
++    bool changed = EditHotkey("NR toggle key", settings.toggleKey, settings.screenshotKey,
++                              toggleCapture, lastToggleFrame);
++    if (toggleCapture)
++        screenshotCapture = false;
++    changed |= EditHotkey("Screenshot key", settings.screenshotKey, settings.toggleKey,
++                          screenshotCapture, lastScreenshotFrame);
++    if (screenshotCapture)
++        toggleCapture = false;
++    changed |= ImGui::InputText("Screenshot folder", settings.screenshotDirectory,
++                                sizeof(settings.screenshotDirectory),
++                                ImGuiInputTextFlags_EnterReturnsTrue);
++    ImGui::TextDisabled("Default: DLSS5 Screenshots in the game folder");
++    return changed;
 +}
 +}
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-look.hpp b/OptiScaler/framegen/ffx/endfield-amd-look.hpp
@@ -1188,8 +1336,119 @@ index 00000000..94b00082
 +    {&EndfieldAmdSettings::lookHaloBright, L"NRLookHaloBrightSide", "Bright halo suppression", 0.f, 0.f, 1.f},
 +};
 +}
+diff --git a/OptiScaler/framegen/ffx/endfield-amd-readback.hpp b/OptiScaler/framegen/ffx/endfield-amd-readback.hpp
+new file mode 100644
+index 00000000..bc156df7
+--- /dev/null
++++ b/OptiScaler/framegen/ffx/endfield-amd-readback.hpp
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstdint>
++#include <vulkan/vulkan.h>
++
++namespace endfield {
++struct ScreenshotReadback {
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    void* pixels = nullptr;
++    VkExtent2D extent{};
++    VkFormat format = VK_FORMAT_UNDEFINED;
++
++    void release(VkDevice device) {
++        if (pixels)
++            vkUnmapMemory(device, memory);
++        if (buffer)
++            vkDestroyBuffer(device, buffer, nullptr);
++        if (memory)
++            vkFreeMemory(device, memory, nullptr);
++        *this = {};
++    }
++
++    bool record(VkPhysicalDevice adapter, VkDevice device, VkCommandBuffer cmd, VkImage image,
++                VkImageLayout layout, VkExtent2D size, VkFormat imageFormat) {
++        const uint64_t pixelCount = uint64_t(size.width) * size.height;
++        if (!image || pixelCount == 0 || pixelCount > UINT32_MAX / 4 ||
++            (imageFormat != VK_FORMAT_R8G8B8A8_UNORM && imageFormat != VK_FORMAT_R8G8B8A8_SRGB &&
++             imageFormat != VK_FORMAT_B8G8R8A8_UNORM && imageFormat != VK_FORMAT_B8G8R8A8_SRGB))
++            return false;
++
++        const VkDeviceSize bytes = pixelCount * 4;
++        if (pixels == nullptr || size.width != extent.width || size.height != extent.height) {
++            release(device);
++            if (!allocate(adapter, device, bytes)) {
++                release(device);
++                return false;
++            }
++        }
++        extent = size;
++        format = imageFormat;
++
++        VkImageMemoryBarrier transition{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++        transition.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++        transition.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        transition.oldLayout = layout;
++        transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        transition.image = image;
++        transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             0, 0, nullptr, 0, nullptr, 1, &transition);
++
++        VkBufferImageCopy copy{};
++        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++        copy.imageExtent = {extent.width, extent.height, 1};
++        vkCmdCopyImageToBuffer(cmd, image, transition.newLayout, buffer, 1, &copy);
++
++        transition.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        transition.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++        transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        transition.newLayout = layout;
++        VkBufferMemoryBarrier toHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
++        toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++        toHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        toHost.buffer = buffer;
++        toHost.size = bytes;
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
++                             0, 0, nullptr, 1, &toHost, 1, &transition);
++        return true;
++    }
++
++private:
++    bool allocate(VkPhysicalDevice adapter, VkDevice device, VkDeviceSize bytes) {
++        VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++        create.size = bytes;
++        create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        if (vkCreateBuffer(device, &create, nullptr, &buffer) != VK_SUCCESS)
++            return false;
++
++        VkMemoryRequirements requirements{};
++        vkGetBufferMemoryRequirements(device, buffer, &requirements);
++        VkPhysicalDeviceMemoryProperties properties{};
++        vkGetPhysicalDeviceMemoryProperties(adapter, &properties);
++        constexpr auto host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        for (uint32_t index = 0; index < properties.memoryTypeCount; ++index) {
++            if (!(requirements.memoryTypeBits & (1u << index)) ||
++                (properties.memoryTypes[index].propertyFlags & host) != host)
++                continue;
++            VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++            allocation.allocationSize = requirements.size;
++            allocation.memoryTypeIndex = index;
++            return vkAllocateMemory(device, &allocation, nullptr, &memory) == VK_SUCCESS &&
++                   vkBindBufferMemory(device, buffer, memory, 0) == VK_SUCCESS &&
++                   vkMapMemory(device, memory, 0, bytes, 0, &pixels) == VK_SUCCESS;
++        }
++        return false;
++    }
++};
++}
 diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
-index ea9208cc..ea90c4e4 100644
+index ea9208cc..2ba66bfb 100644
 --- a/OptiScaler/hooks/Vulkan_Hooks.cpp
 +++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
 @@ -7,6 +7,7 @@
@@ -1250,7 +1509,7 @@ index ea9208cc..ea90c4e4 100644
 +        const auto query = module == nullptr ? nullptr :
 +            reinterpret_cast<PFN_EndfieldAmdBridgeGetApi>(GetProcAddress(module, ENDFIELD_AMD_BRIDGE_EXPORT));
 +        if (const auto* api = query == nullptr ? nullptr : query(ENDFIELD_AMD_BRIDGE_ABI, sizeof(EndfieldAmdBridgeApi)))
-+            api->pollToggleKey(MenuOverlayBase::IsVisible());
++            api->pollHotkeys(MenuOverlayBase::IsVisible());
 +    }
 +    if (!dxgiBacked && !menuAfterPrepare && !MenuOverlayVk::QueuePresent(queue, &localPresentInfo))
      {
@@ -1665,20 +1924,27 @@ index d296e1c2..6bad7eb8 100644
          state.currentVkFG->SetResource(&res);
      }
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
-index 2580e900..8022d8a2 100644
+index 2580e900..4cf97570 100644
 --- a/OptiScaler/menu/menu_common.cpp
 +++ b/OptiScaler/menu/menu_common.cpp
-@@ -18,6 +18,10 @@
+@@ -18,6 +18,9 @@
  #include <proxies/Streamline_Proxy.h>
 
  #include <framegen/nvngx/Nvngx_FG.h>
 +#include <framegen/ffx/FSRFG_Vk.h>
 +#include <framegen/ffx/endfield-amd-bridge.h>
 +#include <framegen/ffx/endfield-amd-look.hpp>
-+#include <framegen/ffx/endfield-amd-hotkey.hpp>
  #include <upscalers/nvngx/Nvngx_RR.h>
  #include <framegen/reprojection/Reprojection_Dx12.h>
  #include <framegen/flipmeter/FlipMeterFG_Dx12.h>
+@@ -33,6 +36,7 @@
+ #include <version_check.h>
+
+ #include <imgui/imgui_internal.h>
++#include <framegen/ffx/endfield-amd-hotkey.hpp>
+ #include <imgui/ImGuiNotify.hpp>
+ #include <imgui/imgui_impl_win32.h>
+ #include <imgui/imgui_impl_uwp.h>
 @@ -5498,6 +5502,111 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
          {
              ScopedCard card { "FSR FG Settings" };
@@ -1767,7 +2033,7 @@ index 2580e900..8022d8a2 100644
 +                                                          control.minimum, control.maximum, "%.2f");
 +                        ImGui::TreePop();
 +                    }
-+                    changed |= endfield::EditToggleHotkey(settings.toggleKey);
++                    changed |= endfield::EditCaptureSettings(settings);
 +                    ImGui::EndDisabled();
 +                    if (changed)
 +                    {

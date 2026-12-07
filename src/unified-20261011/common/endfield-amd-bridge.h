@@ -4,10 +4,11 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 12u
+#define ENDFIELD_AMD_BRIDGE_ABI 13u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 #define ENDFIELD_AMD_MAX_PASSES 4u
+#define ENDFIELD_AMD_SCREENSHOT_DIR_CAPACITY 1024u
 
 #ifdef __cplusplus
 extern "C" {
@@ -130,6 +131,8 @@ typedef struct EndfieldAmdSettings {
     float prepContrast;
     float prepSaturation;
     uint32_t toggleKey;
+    uint32_t screenshotKey;
+    char screenshotDirectory[ENDFIELD_AMD_SCREENSHOT_DIR_CAPACITY]; // UTF-8, relative to the game directory.
 } EndfieldAmdSettings;
 
 typedef struct EndfieldAmdBridgeApi {
@@ -151,7 +154,10 @@ typedef struct EndfieldAmdBridgeApi {
     void (VKAPI_PTR *getSettings)(EndfieldAmdSettings*);
     void (VKAPI_PTR *setSettings)(const EndfieldAmdSettings*);
     void (VKAPI_PTR *getStatus)(char*, uint32_t);
-    void (VKAPI_PTR *pollToggleKey)(VkBool32 menuVisible);
+    void (VKAPI_PTR *pollHotkeys)(VkBool32 menuVisible);
+    VkBool32 (VKAPI_PTR *takeScreenshotRequest)(void);
+    // The pixel data is copied before returning. Encoding uses a background worker.
+    VkBool32 (VKAPI_PTR *queueScreenshot)(const void* pixels, VkExtent2D extent, VkFormat format);
     void (VKAPI_PTR *setReShadeMenuVisible)(VkBool32);
 } EndfieldAmdBridgeApi;
 

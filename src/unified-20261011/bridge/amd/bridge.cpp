@@ -2,6 +2,7 @@
 #include "../../common/endfield-amd-bridge.h"
 #include "../../common/endfield-amd-look.hpp"
 #include "nr_renodx.hpp"
+#include "screenshot.hpp"
 
 #include <windows.h>
 #include <algorithm>
@@ -33,6 +34,7 @@ constexpr EndfieldAmdSettings defaults = [] {
     for (const auto& control : endfield::exposureControls)
         values.*control.field = control.initial;
     values.toggleKey = VK_F6;
+    values.screenshotKey = VK_F5;
     return values;
 }();
 EndfieldAmdSettings settings = defaults;
@@ -102,8 +104,37 @@ uint32_t readChoice(const std::filesystem::path& path, const wchar_t* key, uint3
         ? static_cast<uint32_t>(value) : fallback;
 }
 
-uint32_t toggleKeyOrDefault(uint32_t key) {
-    return key == 0 || (key >= 8 && key <= 254) ? key : defaults.toggleKey;
+uint32_t validHotkey(uint32_t key, uint32_t fallback) {
+    return key == 0 || (key >= 8 && key <= 254) ? key : fallback;
+}
+
+void setScreenshotDirectory(EndfieldAmdSettings& value, std::string_view directory) {
+    if (directory.empty() || directory.size() >= sizeof(value.screenshotDirectory) ||
+        directory.find_first_of("\r\n") != std::string_view::npos ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, directory.data(),
+                            static_cast<int>(directory.size()), nullptr, 0) == 0)
+        return;
+    std::memcpy(value.screenshotDirectory, directory.data(), directory.size());
+    value.screenshotDirectory[directory.size()] = 0;
+}
+
+void readScreenshotDirectory(const std::filesystem::path& path, EndfieldAmdSettings& value) {
+    // INI numeric fields are ASCII. Read the directory as UTF-8 without the ANSI code page conversion.
+    std::ifstream file(path, std::ios::binary);
+    bool inSection = false;
+    for (std::string line; std::getline(file, line);) {
+        if (line.ends_with('\r'))
+            line.pop_back();
+        std::string_view field = line;
+        if (field.starts_with("\xef\xbb\xbf"))
+            field.remove_prefix(3);
+        if (field.starts_with('['))
+            inSection = field == "[RenoDX.DLSS5]";
+        if (inSection && field.starts_with("NRScreenshotDir=")) {
+            setScreenshotDirectory(value, field.substr(sizeof("NRScreenshotDir=")-1));
+            return;
+        }
+    }
 }
 
 bool sameLook(const EndfieldAmdSettings& lhs, const EndfieldAmdSettings& rhs) {
@@ -133,7 +164,12 @@ void loadSettings() {
         settings.upscaledPasses = readChoice(path, L"NRUpscaledPasses", defaults.upscaledPasses, ENDFIELD_AMD_MAX_PASSES);
         settings.presentPasses = readChoice(path, L"NRPresentPasses", defaults.presentPasses, ENDFIELD_AMD_MAX_PASSES);
         settings.adjustLook = readChoice(path, L"NRLookMode", defaults.adjustLook, 1);
-        settings.toggleKey = toggleKeyOrDefault(readChoice(path, L"NRToggleKey", defaults.toggleKey, 254));
+        settings.toggleKey = validHotkey(readChoice(path, L"NRToggleKey", defaults.toggleKey, 254), defaults.toggleKey);
+        settings.screenshotKey = validHotkey(readChoice(path, L"NRScreenshotKey", defaults.screenshotKey, 254),
+                                             defaults.screenshotKey);
+        if (settings.screenshotKey == settings.toggleKey)
+            settings.screenshotKey = 0;
+        readScreenshotDirectory(path, settings);
         for (const auto& control : endfield::lookControls)
             settings.*control.field = std::clamp(readSetting(path, control.key, control.initial),
                                                 control.minimum, control.maximum);
@@ -170,7 +206,9 @@ bool saveSettings() noexcept {
              << "NRUpscaledPasses=" << settings.upscaledPasses << "\r\n"
              << "NRPresentPasses=" << settings.presentPasses << "\r\n"
              << "NRLookMode=" << settings.adjustLook << "\r\n"
-             << "NRToggleKey=" << settings.toggleKey << "\r\n";
+             << "NRToggleKey=" << settings.toggleKey << "\r\n"
+             << "NRScreenshotKey=" << settings.screenshotKey << "\r\n"
+             << "NRScreenshotDir=" << settings.screenshotDirectory << "\r\n";
         const auto writeControls = [&](const auto& controls) {
             for (const auto& control : controls) {
                 const std::wstring_view key(control.key);
@@ -495,8 +533,17 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
         next.*control.field = std::isfinite(input) ? std::clamp(input, control.minimum, control.maximum)
                                                    : control.initial;
     }
-    next.toggleKey = toggleKeyOrDefault(value->toggleKey);
-    const bool changed = next.toggleKey != settings.toggleKey || next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
+    next.toggleKey = validHotkey(value->toggleKey, defaults.toggleKey);
+    next.screenshotKey = validHotkey(value->screenshotKey, defaults.screenshotKey);
+    if (next.screenshotKey == next.toggleKey)
+        next.screenshotKey = 0;
+    const auto* terminator = static_cast<const char*>(std::memchr(value->screenshotDirectory, 0,
+                                                                  sizeof(value->screenshotDirectory)));
+    if (terminator)
+        setScreenshotDirectory(next, {value->screenshotDirectory, terminator});
+    const bool changed = next.toggleKey != settings.toggleKey || next.screenshotKey != settings.screenshotKey ||
+        std::strcmp(next.screenshotDirectory, settings.screenshotDirectory) != 0 ||
+        next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
         next.renderPasses != settings.renderPasses || next.upscaledPasses != settings.upscaledPasses ||
         next.presentPasses != settings.presentPasses ||
         adjusted || !sameLook(next, settings) || !endfield::exposureControlsEqual(next, settings);
@@ -813,29 +860,67 @@ void VKAPI_CALL setReShadeMenuVisible(VkBool32 visible) {
     reShadeMenuVisible = visible != VK_FALSE;
 }
 
-void VKAPI_CALL pollToggleKey(VkBool32 menuVisible) {
+struct HotkeyEdge {
+    uint32_t lastKey = 0;
+    bool wasDown = false;
+    bool wasEligible = false;
+
+    bool poll(uint32_t key, bool eligible) {
+        const bool down = key != 0 && (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+        const bool pressed = eligible && wasEligible && lastKey == key && down && !wasDown;
+        lastKey = key;
+        wasDown = down;
+        wasEligible = eligible;
+        return pressed;
+    }
+};
+
+bool screenshotRequested = false;
+
+void VKAPI_CALL pollHotkeys(VkBool32 menuVisible) {
     std::lock_guard lock(settingsMutex);
     loadSettings();
-    static uint32_t lastKey = 0;
-    static bool wasDown = false;
-    static bool wasEligible = false;
-    const auto key = settings.toggleKey;
+    static HotkeyEdge toggle;
+    static HotkeyEdge screenshot;
     DWORD foregroundProcess = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
     const bool eligible = !menuVisible && !reShadeMenuVisible && foregroundProcess == GetCurrentProcessId();
-    const bool down = key != 0 && (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
-    const bool pressed = eligible && wasEligible && lastKey == key && down && !wasDown;
-    lastKey = key;
-    wasDown = down;
-    wasEligible = eligible;
-    if (pressed) {
+    if (toggle.poll(settings.toggleKey, eligible)) {
         settings.enabled = !settings.enabled;
         settingsSaveFailed = !saveSettings();
+    }
+    const bool capture = screenshot.poll(settings.screenshotKey, eligible);
+    screenshotRequested = eligible && (screenshotRequested || capture);
+}
+
+VkBool32 VKAPI_CALL takeScreenshotRequest() {
+    std::lock_guard lock(settingsMutex);
+    const bool pending = screenshotRequested;
+    screenshotRequested = false;
+    return pending;
+}
+
+VkBool32 VKAPI_CALL queueScreenshot(const void* pixels, VkExtent2D extent, VkFormat format) {
+    try {
+        std::filesystem::path directory;
+        {
+            std::lock_guard lock(settingsMutex);
+            loadSettings();
+            const auto configured = std::u8string_view(reinterpret_cast<const char8_t*>(settings.screenshotDirectory));
+            directory = configured.empty() ? std::filesystem::path(L"DLSS5 Screenshots") : std::filesystem::path(configured);
+        }
+        if (directory.is_relative())
+            directory = moduleDirectory(nullptr) / directory;
+        return endfield::QueueScreenshot(module, std::move(directory), pixels, extent, format);
+    } catch (...) {
+        OutputDebugStringA("[Endfield AMD] Screenshot could not be queued\n");
+        return VK_FALSE;
     }
 }
 
 const EndfieldAmdBridgeApi api{ENDFIELD_AMD_BRIDGE_ABI,sizeof(EndfieldAmdBridgeApi),
-    create,record,reset,destroy,getSettings,setSettings,getStatus,pollToggleKey,setReShadeMenuVisible};
+    create,record,reset,destroy,getSettings,setSettings,getStatus,pollHotkeys,
+    takeScreenshotRequest,queueScreenshot,setReShadeMenuVisible};
 }
 
 extern "C" __declspec(dllexport) const EndfieldAmdBridgeApi* VKAPI_CALL
