@@ -232,6 +232,7 @@ struct Bridge {
         rc.root = utf8(folder); rc.network = 0;
         rc.width = sc.nr_width; rc.height = sc.nr_height;
         rc.colour_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        rc.motion_point = true; // DLSS samples the engine vector at the colour pixel.
         nr::TemporalConfig temporal{};
         temporal.enable = std::filesystem::is_regular_file(folder/"dlssnr-amd"/"shaders"/"temporal"/"temporal_pre_fp32.spv");
         runtime = std::make_unique<nr::Runtime>(adopted,rc,nr::ControlMaskConfig{},temporal);
@@ -370,6 +371,8 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             stageFrame.motion = {frame->motion,frame->motionFormat,frame->motionExtent.width,frame->motionExtent.height,
                                  frame->motionLayout,frame->motionLayout};
             stageFrame.motion.usage = frame->motionUsage;
+            stageFrame.motion_x = static_cast<uint32_t>(frame->motionOffset.x);
+            stageFrame.motion_y = static_cast<uint32_t>(frame->motionOffset.y);
             stageFrame.motion_scale_x = frame->motionScaleX;
             stageFrame.motion_scale_y = frame->motionScaleY;
         }
@@ -399,11 +402,17 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
                 engine.colour = proxy;
                 engine.target = target;
                 engine.motion = stageFrame.motion;
+                engine.motion_x = stageFrame.motion_x;
+                engine.motion_y = stageFrame.motion_y;
+                engine.motion_texture_width = frame->motionTextureExtent.width;
+                engine.motion_texture_height = frame->motionTextureExtent.height;
                 engine.motion_scale_x = stageFrame.motion_scale_x;
                 engine.motion_scale_y = stageFrame.motion_scale_y;
                 engine.depth = {frame->depth,frame->depthFormat,frame->depthExtent.width,frame->depthExtent.height,
                                 frame->depthLayout,frame->depthLayout};
                 engine.depth.usage = frame->depthUsage;
+                engine.depth_x = static_cast<uint32_t>(frame->depthOffset.x);
+                engine.depth_y = static_cast<uint32_t>(frame->depthOffset.y);
                 engine.depth_inverted = frame->depthInverted != 0;
                 engine.reset = reset;
                 applied = b.runtime->record_engine(cmd,engine,controls).frame.applied;

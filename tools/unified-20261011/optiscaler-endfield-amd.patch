@@ -11,18 +11,19 @@ index 667d74ab..a8030e7f 100644
      return true;
  }
 diff --git a/OptiScaler/framegen/IFGFeature_Vk.h b/OptiScaler/framegen/IFGFeature_Vk.h
-index 3d53f80b..a7421292 100644
+index 3d53f80b..c661ec86 100644
 --- a/OptiScaler/framegen/IFGFeature_Vk.h
 +++ b/OptiScaler/framegen/IFGFeature_Vk.h
-@@ -14,6 +14,7 @@ struct VkFGResource
+@@ -14,13 +14,16 @@ struct VkFGResource
      VkImageView view = VK_NULL_HANDLE; // Sampled view of the image, if the input or a copy has one
      VkFormat format = VK_FORMAT_UNDEFINED;
      VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 +    VkImageUsageFlags usage = 0; // Unknown unless the producer includes Vulkan usage flags.
      uint32_t imageWidth = 0; // Whole image
      uint32_t imageHeight = 0;
++    VkOffset2D offset {}; // Used area in the texture
      uint32_t width = 0; // Used area
-@@ -21,6 +22,7 @@ struct VkFGResource
+     uint32_t height = 0;
      VkCommandBuffer cmdBuffer = VK_NULL_HANDLE;
      FG_ResourceValidity validity = FG_ResourceValidity::ValidNow;
      int frameIndex = -1;
@@ -31,7 +32,7 @@ index 3d53f80b..a7421292 100644
  
  class IFGFeature_Vk : public virtual IFGFeature
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..dfe2a29e 100644
+index d1e49c0f..b29679cb 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,104 @@
@@ -284,7 +285,7 @@ index d1e49c0f..dfe2a29e 100644
  }
  
  void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
-@@ -795,13 +953,198 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +953,206 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
  
@@ -315,7 +316,8 @@ index d1e49c0f..dfe2a29e 100644
 +        State::Instance().activeFgInput != FGInput::DLSSG || IsHdr() || present->swapchainCount != 1 ||
 +        present->pSwapchains == nullptr || present->pSwapchains[0] != _swapchain || present->pImageIndices == nullptr ||
 +        hudless.format != _swapchainFormat || hudless.imageWidth != _swapchainExtent.width ||
-+        hudless.imageHeight != _swapchainExtent.height)
++        hudless.imageHeight != _swapchainExtent.height ||
++        hudless.offset.x != 0 || hudless.offset.y != 0)
 +    {
 +        LOG_TRACE("Endfield AMD NR: rejected FG provider, swapchain or HUD-less extent");
 +        return;
@@ -411,27 +413,33 @@ index d1e49c0f..dfe2a29e 100644
 +        frame.region = { {}, _swapchainExtent };
 +    frame.reset = _amdReset || reset;
 +    const auto slot = config.frameID % BUFFER_COUNT;
-+    // Currently only use full, unjittered guides. The RenoDX stage can copy them from the tagged image.
++    // A guide grid may occupy a subrect of a larger allocation.
++    const auto usableGuide = [](const VkFGResource& guide)
++    {
++        return guide.image != VK_NULL_HANDLE && guide.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
++               guide.offset.x >= 0 && guide.offset.y >= 0 && guide.width != 0 && guide.height != 0 &&
++               uint64_t(guide.offset.x) + guide.width <= guide.imageWidth &&
++               uint64_t(guide.offset.y) + guide.height <= guide.imageHeight;
++    };
++    // These guides cover the active scene. A letterboxed scene still needs a cropped colour input.
 +    if (!IsJitteredMVs() &&
 +        frame.region.offset.x == 0 && frame.region.offset.y == 0 &&
 +        frame.region.extent.width == frame.extent.width && frame.region.extent.height == frame.extent.height &&
-+        motion.image != VK_NULL_HANDLE && motion.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
-+        motion.width != 0 && motion.height != 0 && motion.width == motion.imageWidth &&
-+        motion.height == motion.imageHeight && (motion.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
++        usableGuide(motion) && (motion.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
 +        std::isfinite(_mvScaleX[slot]) && std::isfinite(_mvScaleY[slot]) &&
 +        _mvScaleX[slot] != 0.0f && _mvScaleY[slot] != 0.0f)
 +    {
 +        frame.motion = motion.image;
 +        frame.motionLayout = motion.layout;
 +        frame.motionFormat = motion.format;
++        frame.motionOffset = motion.offset;
 +        frame.motionExtent = { motion.width, motion.height };
++        frame.motionTextureExtent = { motion.imageWidth, motion.imageHeight };
 +        frame.motionUsage = motion.usage;
 +        frame.motionScaleX = _mvScaleX[slot] / motion.width;
 +        frame.motionScaleY = _mvScaleY[slot] / motion.height;
 +    }
-+    if (frame.motion && depth.image != VK_NULL_HANDLE && depth.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
-+        depth.width == motion.width && depth.height == motion.height &&
-+        depth.width == depth.imageWidth && depth.height == depth.imageHeight)
++    if (frame.motion && usableGuide(depth) && depth.width == motion.width && depth.height == motion.height)
 +    {
 +        const bool readable = depth.format == VK_FORMAT_R32_SFLOAT
 +            ? (depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0
@@ -442,6 +450,7 @@ index d1e49c0f..dfe2a29e 100644
 +            frame.depth = depth.image;
 +            frame.depthLayout = depth.layout;
 +            frame.depthFormat = depth.format;
++            frame.depthOffset = depth.offset;
 +            frame.depthExtent = { depth.width, depth.height };
 +            frame.depthUsage = depth.usage;
 +            frame.depthInverted = IsInvertedDepth();
@@ -484,7 +493,7 @@ index d1e49c0f..dfe2a29e 100644
  {
      if (_fgContext == nullptr)
          return VK_NULL_HANDLE;
-@@ -885,7 +1228,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -885,7 +1236,8 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      _hudlessInCopy[fIndex] = false;
  
@@ -494,7 +503,7 @@ index d1e49c0f..dfe2a29e 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1265,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1273,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
  
@@ -535,7 +544,7 @@ index d1e49c0f..dfe2a29e 100644
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1309,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1317,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -551,7 +560,7 @@ index d1e49c0f..dfe2a29e 100644
  
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1365,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1373,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
  
@@ -566,7 +575,7 @@ index d1e49c0f..dfe2a29e 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
  
-@@ -1001,10 +1395,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1403,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -591,7 +600,7 @@ index d1e49c0f..dfe2a29e 100644
      UiUnblendSubmitted(fIndex, unblended);
  
      return _preparedSemaphore[fIndex];
-@@ -1038,11 +1446,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1038,11 +1454,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
      {
          LOG_WARN("Cancel dispatch, frameID: {}", params->frameID);
          params->numGeneratedFrames = 0;
@@ -691,18 +700,22 @@ index ea9208cc..14e4fcdf 100644
  
      if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
 diff --git a/OptiScaler/inputs/FG/Streamline_Inputs.cpp b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
-index d296e1c2..6ba67d34 100644
+index d296e1c2..6bad7eb8 100644
 --- a/OptiScaler/inputs/FG/Streamline_Inputs.cpp
 +++ b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
-@@ -438,6 +438,7 @@ bool Sl_Inputs::reportResource(const sl::ResourceTag& tag, void* cmdBuffer, uint
+@@ -438,13 +438,19 @@ bool Sl_Inputs::reportResource(const sl::ResourceTag& tag, void* cmdBuffer, uint
          res.view = (VkImageView) tag.resource->view;
          res.format = (VkFormat) tag.resource->nativeFormat;
          res.layout = (VkImageLayout) tag.resource->state;
 +        res.usage = static_cast<VkImageUsageFlags>(tag.resource->usage);
          res.imageWidth = tag.resource->width;
          res.imageHeight = tag.resource->height;
++        if (tag.extent && tag.extent.left <= INT32_MAX && tag.extent.top <= INT32_MAX)
++            res.offset = { static_cast<int32_t>(tag.extent.left), static_cast<int32_t>(tag.extent.top) };
++        else if (tag.extent)
++            res.offset = { -1, -1 };
          res.width = (uint32_t) width;
-@@ -445,6 +446,7 @@ bool Sl_Inputs::reportResource(const sl::ResourceTag& tag, void* cmdBuffer, uint
+         res.height = height;
          res.cmdBuffer = (VkCommandBuffer) cmdBuffer;
          res.validity = validity;
          res.frameIndex = frameIndex;
@@ -861,17 +874,17 @@ index d3c64489..8fbee66f 100644
  
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
-index 00000000..0f0ed863
+index 00000000..57257015
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,100 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
 +#include <stdint.h>
 +#include <vulkan/vulkan.h>
 +
-+#define ENDFIELD_AMD_BRIDGE_ABI 3u
++#define ENDFIELD_AMD_BRIDGE_ABI 4u
 +#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 +#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 +
@@ -912,7 +925,9 @@ index 00000000..0f0ed863
 +    VkImage motion;
 +    VkImageLayout motionLayout;
 +    VkFormat motionFormat;
++    VkOffset2D motionOffset;
 +    VkExtent2D motionExtent;
++    VkExtent2D motionTextureExtent;
 +    VkImageUsageFlags motionUsage;
 +    // Convert the stored backward vectors to normalized screen units.
 +    float motionScaleX;
@@ -920,6 +935,7 @@ index 00000000..0f0ed863
 +    VkImage depth;
 +    VkImageLayout depthLayout;
 +    VkFormat depthFormat;
++    VkOffset2D depthOffset;
 +    VkExtent2D depthExtent;
 +    VkImageUsageFlags depthUsage;
 +    VkBool32 depthInverted;
