@@ -733,7 +733,7 @@ index d296e1c2..6bad7eb8 100644
          state.currentVkFG->SetResource(&res);
      }
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
-index 2580e900..1eaa744b 100644
+index 2580e900..326c5fde 100644
 --- a/OptiScaler/menu/menu_common.cpp
 +++ b/OptiScaler/menu/menu_common.cpp
 @@ -18,6 +18,8 @@
@@ -745,7 +745,7 @@ index 2580e900..1eaa744b 100644
  #include <upscalers/nvngx/Nvngx_RR.h>
  #include <framegen/reprojection/Reprojection_Dx12.h>
  #include <framegen/flipmeter/FlipMeterFG_Dx12.h>
-@@ -5498,6 +5500,53 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
+@@ -5498,6 +5500,65 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
          {
              ScopedCard card { "FSR FG Settings" };
  
@@ -769,6 +769,9 @@ index 2580e900..1eaa744b 100644
 +                    bool enabled = settings.enabled != 0;
 +                    bool compare = settings.compareOriginal != 0;
 +                    bool character = settings.characterMask != 0;
++                    bool independent = settings.independentSkin != 0;
++                    int style = static_cast<int>(settings.style);
++                    int stability = static_cast<int>(settings.detailStability);
 +                    constexpr uint32_t percents[] {100, 67, 58, 50};
 +                    int resolution = 3;
 +                    for (int i = 0; i < 4; ++i)
@@ -778,10 +781,16 @@ index 2580e900..1eaa744b 100644
 +                    bool changed = ImGui::Checkbox("Enable neural rendering", &enabled);
 +                    changed |= ImGui::Checkbox("Compare with original", &compare);
 +                    changed |= ImGui::Combo("NR resolution", &resolution, "Full (100%)\0Quality (67%)\0Balanced (58%)\0Performance (50%)\0");
++                    changed |= ImGui::Combo("Style", &style, "Default\0Natural\0Cinematic\0");
 +                    changed |= ImGui::SliderFloat("Intensity", &settings.intensity, 0.0f, 2.0f, "%.2f");
 +                    changed |= ImGui::SliderFloat("Local tone", &settings.localTone, 0.0f, 2.0f, "%.2f");
 +                    changed |= ImGui::SliderFloat("Local structure", &settings.localStructure, 0.0f, 2.0f, "%.2f");
 +                    changed |= ImGui::Checkbox("Character protection", &character);
++                    ImGui::BeginDisabled(!character);
++                    changed |= ImGui::Checkbox("Independent skin", &independent);
++                    changed |= ImGui::SliderFloat("Character / skin", &settings.skinStructure, -1.0f, 1.0f, "%.2f");
++                    ImGui::EndDisabled();
++                    changed |= ImGui::Combo("Detail stability", &stability, "Auto (recommended)\0Off\0Always\0");
 +                    ImGui::EndDisabled();
 +                    if (changed)
 +                    {
@@ -790,6 +799,9 @@ index 2580e900..1eaa744b 100644
 +                        settings.enabled = enabled;
 +                        settings.compareOriginal = compare;
 +                        settings.characterMask = character;
++                        settings.independentSkin = independent;
++                        settings.style = style;
++                        settings.detailStability = stability;
 +                        settings.modelPercent = percents[resolution];
 +                        api->setSettings(&settings);
 +                    }
@@ -887,17 +899,17 @@ index d3c64489..8fbee66f 100644
  
 diff --git a/OptiScaler/framegen/ffx/endfield-amd-bridge.h b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
 new file mode 100644
-index 00000000..57257015
+index 00000000..12537793
 --- /dev/null
 +++ b/OptiScaler/framegen/ffx/endfield-amd-bridge.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,104 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
 +#include <stdint.h>
 +#include <vulkan/vulkan.h>
 +
-+#define ENDFIELD_AMD_BRIDGE_ABI 4u
++#define ENDFIELD_AMD_BRIDGE_ABI 5u
 +#define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 +#define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 +
@@ -967,6 +979,10 @@ index 00000000..57257015
 +    float localTone;
 +    float localStructure;
 +    uint32_t characterMask;
++    uint32_t style;
++    float skinStructure;
++    uint32_t independentSkin;
++    uint32_t detailStability;
 +} EndfieldAmdSettings;
 +
 +typedef struct EndfieldAmdBridgeApi {

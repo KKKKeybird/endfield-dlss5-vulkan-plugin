@@ -38,16 +38,31 @@ void draw(reshade::api::effect_runtime*) {
         settings.modelPercent = percents[selected];
     }
     if (ImGui::CollapsingHeader("Adjust NR's look", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::TextUnformatted("Cinematic");
+        int style = static_cast<int>(settings.style);
+        int stability = static_cast<int>(settings.detailStability);
+        bool independent = settings.independentSkin != 0;
+        changed |= ImGui::Combo("Style", &style, "Default\0Natural\0Cinematic\0");
         changed |= ImGui::SliderFloat("Intensity",&settings.intensity,0.f,2.f,"%.2f");
         changed |= ImGui::SliderFloat("Local tone",&settings.localTone,0.f,2.f,"%.2f");
         changed |= ImGui::SliderFloat("Local structure",&settings.localStructure,0.f,2.f,"%.2f");
         changed |= ImGui::Checkbox("Character mask",&character);
+        ImGui::BeginDisabled(!character);
+        changed |= ImGui::Checkbox("Independent skin", &independent);
+        changed |= ImGui::SliderFloat("Character / skin", &settings.skinStructure, -1.f, 1.f, "%.2f");
+        ImGui::EndDisabled();
+        changed |= ImGui::Combo("Detail stability", &stability, "Auto (recommended)\0Off\0Always\0");
+        settings.style = style;
+        settings.independentSkin = independent;
+        settings.detailStability = stability;
         if (ImGui::Button("Reset look and resolution")) {
             settings.modelPercent = 50;
             settings.intensity = 2.f;
             settings.localTone = 1.5f;
             settings.localStructure = 2.f;
+            settings.style = 2;
+            settings.skinStructure = 0.f;
+            settings.independentSkin = 1;
+            settings.detailStability = 0;
             character = true;
             changed = true;
         }

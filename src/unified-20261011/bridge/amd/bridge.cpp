@@ -22,7 +22,7 @@ constexpr uint32_t kCinematic = 2;
 constexpr VkImageUsageFlags kTransfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 constexpr VkImageSubresourceRange kRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 std::mutex settingsMutex;
-constexpr EndfieldAmdSettings defaults{0,0,50,2.f,1.5f,2.f,1};
+constexpr EndfieldAmdSettings defaults{0,0,50,2.f,1.5f,2.f,1,kCinematic,0.f,1,0};
 EndfieldAmdSettings settings = defaults;
 constexpr wchar_t kConfigSection[] = L"RenoDX.DLSS5";
 bool settingsLoaded = false;
@@ -83,6 +83,19 @@ float limitLook(float value, float fallback) {
     return std::isfinite(value) ? std::clamp(value, 0.f, 2.f) : fallback;
 }
 
+uint32_t readChoice(const std::filesystem::path& path, const wchar_t* key, uint32_t fallback) {
+    const float value = readSetting(path, key, static_cast<float>(fallback));
+    return value >= 0 && value <= 2 && std::trunc(value) == value
+        ? static_cast<uint32_t>(value) : fallback;
+}
+
+bool sameLook(const EndfieldAmdSettings& lhs, const EndfieldAmdSettings& rhs) {
+    return lhs.intensity == rhs.intensity && lhs.localTone == rhs.localTone &&
+        lhs.localStructure == rhs.localStructure && lhs.characterMask == rhs.characterMask &&
+        lhs.style == rhs.style && lhs.skinStructure == rhs.skinStructure &&
+        lhs.independentSkin == rhs.independentSkin && lhs.detailStability == rhs.detailStability;
+}
+
 void loadSettings() {
     if (settingsLoaded) return;
     settingsLoaded = true;
@@ -95,6 +108,10 @@ void loadSettings() {
         settings.localStructure = limitLook(readSetting(path, L"NRLocalStructure", defaults.localStructure),
                                             defaults.localStructure);
         settings.characterMask = readSetting(path, L"NRAutoMask", defaults.characterMask) != 0.f;
+        settings.style = readChoice(path, L"NRStyle", defaults.style);
+        settings.skinStructure = std::clamp(readSetting(path, L"NRSkinStructure", defaults.skinStructure), -1.f, 1.f);
+        settings.independentSkin = readSetting(path, L"NRSkinIndependent", defaults.independentSkin) != 0.f;
+        settings.detailStability = readChoice(path, L"NRDetailStability", defaults.detailStability);
     } catch (...) {
         settings = defaults;
     }
@@ -114,7 +131,11 @@ bool saveSettings() noexcept {
              << "NRIntensity=" << settings.intensity << "\r\n"
              << "NRLocalTone=" << settings.localTone << "\r\n"
              << "NRLocalStructure=" << settings.localStructure << "\r\n"
-             << "NRAutoMask=" << settings.characterMask << "\r\n";
+             << "NRAutoMask=" << settings.characterMask << "\r\n"
+             << "NRStyle=" << settings.style << "\r\n"
+             << "NRSkinStructure=" << settings.skinStructure << "\r\n"
+             << "NRSkinIndependent=" << settings.independentSkin << "\r\n"
+             << "NRDetailStability=" << settings.detailStability << "\r\n";
         file.close();
         const bool saved = file && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
         if (!saved) DeleteFileW(temp.c_str());
@@ -372,10 +393,13 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
         limitLook(value->localTone, defaults.localTone),
         limitLook(value->localStructure, defaults.localStructure),
         value->characterMask != 0,
+        value->style <= 2 ? value->style : defaults.style,
+        std::isfinite(value->skinStructure) ? std::clamp(value->skinStructure, -1.f, 1.f) : defaults.skinStructure,
+        value->independentSkin != 0,
+        value->detailStability <= 2 ? value->detailStability : defaults.detailStability,
     };
     const bool changed = next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
-        next.intensity != settings.intensity || next.localTone != settings.localTone ||
-        next.localStructure != settings.localStructure || next.characterMask != settings.characterMask;
+        !sameLook(next, settings);
     settings = next;
     if (changed || settingsSaveFailed) settingsSaveFailed = !saveSettings();
 }
@@ -462,13 +486,14 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             barrier(cmd,clean,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,frame->hudlessLayout);
 
         nr::renodx::Settings look{};
-        look.style = kCinematic;
+        look.style = s.style;
         look.intensity = s.intensity;
         look.local_tone = s.localTone;
         look.local_structure = s.localStructure;
-        look.skin_structure = 0;
+        look.skin_structure = s.skinStructure;
+        look.skin_independent = s.independentSkin != 0;
         look.auto_mask = s.characterMask != 0;
-        look.detail_stability = 0; // Yukikaze Auto, with the original 0.15 whole-edit blend in the RenoDX stage.
+        look.detail_stability = s.detailStability;
         b.stage->set(look);
         nr::renodx::StageFrame stageFrame{};
         stageFrame.colour = {b.images[5].image,frame->format,region.extent.width,region.extent.height};
@@ -487,12 +512,8 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         const bool regionChanged = region.offset.x != b.lastRegion.offset.x || region.offset.y != b.lastRegion.offset.y ||
                                    region.extent.width != b.lastRegion.extent.width ||
                                    region.extent.height != b.lastRegion.extent.height;
-        // The original NRIntensity, NRLocalTone, NRLocalStructure and NRAutoMask controls invalidate history.
-        const bool lookChanged = s.intensity != b.lastLook.intensity || s.localTone != b.lastLook.localTone ||
-                                 s.localStructure != b.lastLook.localStructure ||
-                                 s.characterMask != b.lastLook.characterMask;
         stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1 || regionChanged ||
-                           lookChanged || temporal != b.usedTemporal;
+                           !sameLook(s, b.lastLook) || temporal != b.usedTemporal;
         stageFrame.style_grade = b.runtime->style_grade_active();
         stageFrame.style_grade_accel = b.runtime->style_grade_accelerated();
         bool applied = false;

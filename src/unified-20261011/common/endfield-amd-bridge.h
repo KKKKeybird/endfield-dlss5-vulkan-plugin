@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define ENDFIELD_AMD_BRIDGE_ABI 4u
+#define ENDFIELD_AMD_BRIDGE_ABI 5u
 #define ENDFIELD_AMD_BRIDGE_MODULE L"endfield-amd-bridge.asi"
 #define ENDFIELD_AMD_BRIDGE_EXPORT "EndfieldAmdBridgeGetApi"
 
@@ -74,6 +74,10 @@ typedef struct EndfieldAmdSettings {
     float localTone;
     float localStructure;
     uint32_t characterMask;
+    uint32_t style;
+    float skinStructure;
+    uint32_t independentSkin;
+    uint32_t detailStability;
 } EndfieldAmdSettings;
 
 typedef struct EndfieldAmdBridgeApi {

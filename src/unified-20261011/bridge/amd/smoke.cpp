@@ -66,6 +66,10 @@ int main(int argc,char** argv) {
                 const bool differentScene = frameId == 4;
                 const bool missingGuides = frameId == 6;
                 settings.intensity = frameId == 8 ? 0.75f : 1.0f;
+                settings.style = frameId == 8 ? 1u : 2u;
+                settings.skinStructure = frameId == 8 ? 0.25f : 0.f;
+                settings.independentSkin = frameId != 8;
+                settings.detailStability = frameId == 8 ? 1u : 0u;
                 api->setSettings(&settings);
                 auto input = original;
                 if (differentScene)
