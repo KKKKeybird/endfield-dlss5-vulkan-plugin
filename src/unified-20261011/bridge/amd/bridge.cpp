@@ -75,6 +75,8 @@ struct Bridge {
     uint32_t scale{};
     uint64_t generation{};
     uint64_t lastFrame{};
+    VkRect2D lastRegion{};
+    bool lastCharacterMask = false;
     bool resetHistory = true;
     bool usedTemporal = false;
     bool temporalAvailable = false;
@@ -372,8 +374,11 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             stageFrame.motion_scale_y = frame->motionScaleY;
         }
         const bool temporal = b.temporalAvailable && frame->motion && frame->depth;
-        stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1 ||
-                           temporal != b.usedTemporal;
+        const bool regionChanged = region.offset.x != b.lastRegion.offset.x || region.offset.y != b.lastRegion.offset.y ||
+                                   region.extent.width != b.lastRegion.extent.width ||
+                                   region.extent.height != b.lastRegion.extent.height;
+        stageFrame.reset = b.resetHistory || frame->reset || frame->frameId != b.lastFrame+1 || regionChanged ||
+                           look.auto_mask != b.lastCharacterMask || temporal != b.usedTemporal;
         stageFrame.style_grade = b.runtime->style_grade_active();
         stageFrame.style_grade_accel = b.runtime->style_grade_accelerated();
         bool applied = false;
@@ -383,8 +388,11 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
             controls.style = static_cast<int>(look.style);
             controls.intensity = look.intensity;
             controls.local_tone = look.local_tone;
-            controls.local_structure = look.local_structure;
-            controls.skin_structure = look.skin_structure;
+            // Yukikaze SentSkinSteering caps the model's structure input with character protection enabled.
+            controls.local_structure = look.auto_mask && look.skin_independent
+                ? std::min(look.local_structure,1.f) : look.local_structure;
+            controls.skin_structure = look.auto_mask && look.skin_independent && look.skin_structure < 0.f
+                ? 1.f : look.skin_structure;
             controls.automatic_mask = look.auto_mask;
             if (temporal) {
                 nr::EngineFrame engine{};
@@ -443,6 +451,8 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
         b.resetHistory = false;
         b.usedTemporal = temporal;
         b.lastFrame = frame->frameId;
+        b.lastRegion = region;
+        b.lastCharacterMask = look.auto_mask;
         setStatus(temporal ? "MochiNR recorded before Vulkan FSR-FG (same-frame depth + motion history)"
                          : frame->motion ? "MochiNR recorded before Vulkan FSR-FG (Detail Stability active)"
                                 : "MochiNR recorded before Vulkan FSR-FG (no compatible motion guide)");

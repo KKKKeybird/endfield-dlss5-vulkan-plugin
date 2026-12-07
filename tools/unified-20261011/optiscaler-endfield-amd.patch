@@ -31,7 +31,7 @@ index 3d53f80b..a7421292 100644
  
  class IFGFeature_Vk : public virtual IFGFeature
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
-index d1e49c0f..b714dd8a 100644
+index d1e49c0f..dfe2a29e 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Vk.cpp
 @@ -2,11 +2,104 @@
@@ -273,7 +273,18 @@ index d1e49c0f..b714dd8a 100644
      }
  }
  
-@@ -795,13 +950,201 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -727,7 +882,10 @@ void FSRFG_Vk::Deactivate()
+         return;
+ 
+     if (_fgContext == nullptr || ConfigureEnabled(false) == FFX_API_RETURN_OK)
++    {
+         _isActive = false;
++        _amdReset = true;
++    }
+ }
+ 
+ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
+@@ -795,13 +953,198 @@ void FSRFG_Vk::EvaluateState(FG_Constants& fgConstants)
      state.scChanged = false;
  }
  
@@ -418,10 +429,7 @@ index d1e49c0f..b714dd8a 100644
 +        frame.motionScaleX = _mvScaleX[slot] / motion.width;
 +        frame.motionScaleY = _mvScaleY[slot] / motion.height;
 +    }
-+    // Slot identity alone is not proof of freshness: late tags can fall back to the current slot.
-+    const bool matchedGuides = hudless.streamlineFrameId != 0 &&
-+        hudless.streamlineFrameId == motion.streamlineFrameId && motion.streamlineFrameId == depth.streamlineFrameId;
-+    if (frame.motion && matchedGuides && depth.image != VK_NULL_HANDLE && depth.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
++    if (frame.motion && depth.image != VK_NULL_HANDLE && depth.layout != VK_IMAGE_LAYOUT_UNDEFINED &&
 +        depth.width == motion.width && depth.height == motion.height &&
 +        depth.width == depth.imageWidth && depth.height == depth.imageHeight)
 +    {
@@ -486,34 +494,48 @@ index d1e49c0f..b714dd8a 100644
      {
          // FFX only accepts a few formats close to the swapchain's, converting avoids that.
          // The HUD shaders change and read our copy.
-@@ -921,6 +1265,26 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -921,6 +1265,40 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      fgConfig.generationRect.width = config->FGRectWidth.value_or(rectWidth);
      fgConfig.generationRect.height = config->FGRectHeight.value_or(rectHeight);
  
 +    const auto originalHudless = fgConfig.HUDLessColor;
-+    if (_amdTransferImages && !_amdBridge)
++    if (_amdTransferImages)
 +    {
-+        const char* reason = !onGameQueue ? "different Present queue"
-+                             : !hudless || originalHudless.resource == nullptr ? "no usable HUD-less image"
-+                             : willDispatchFrame != _frameCount && willDispatchFrame != _presentFrame
-+                                 ? "FG frame does not match Present"
++        const bool currentPresent = willDispatchFrame == _frameCount || willDispatchFrame == _presentFrame;
++        // The circular slots can retain an entire matching triplet after the game stops tagging.
++        // Match every tag to the dispatch frame before borrowing the images or touching NR history.
++        const bool freshResources = hudless && willDispatchFrame != 0 &&
++                                    hudless->streamlineFrameId == willDispatchFrame &&
++                                    velocity->streamlineFrameId == willDispatchFrame &&
++                                    depth->streamlineFrameId == willDispatchFrame;
++        const bool fgRunning = IsGenerating() && config->IsFGEnabled();
++        const char* bypass = !fgRunning ? "frame generation stopped"
++                             : !currentPresent || !freshResources ? "waiting for current Streamline tags"
++                             : !onGameQueue || originalHudless.resource == nullptr ? "no usable Present input"
 +                             : nullptr;
-+        if (reason != nullptr && _amdLastWaitingReason != reason)
++        if (bypass != nullptr)
 +        {
-+            _amdLastWaitingReason = reason;
-+            LOG_INFO("Endfield AMD NR preflight: {}", reason);
++            _amdReset = true;
++            if (_amdLastWaitingReason != bypass)
++            {
++                _amdLastWaitingReason = bypass;
++                LOG_INFO("Endfield AMD NR bypass: {} (FG {}, color {}, motion {}, depth {})", bypass,
++                         willDispatchFrame, hudless ? hudless->streamlineFrameId : 0,
++                         velocity->streamlineFrameId, depth->streamlineFrameId);
++            }
 +        }
-+    }
-+    if (onGameQueue && hudless && originalHudless.resource != nullptr &&
-+        (willDispatchFrame == _frameCount || willDispatchFrame == _presentFrame))
-+    {
-+        RecordAmdBridge(cmdBuffer, pPresentInfo, *hudless, *velocity, *depth, fgConfig, _reset[fIndex] != 0);
++        else
++        {
++            RecordAmdBridge(cmdBuffer, pPresentInfo, *hudless, *velocity, *depth, fgConfig, _reset[fIndex] != 0);
++            if (fgConfig.HUDLessColor.resource != originalHudless.resource)
++                _amdLastWaitingReason = {};
++        }
 +    }
 +
      fgConfig.frameGenerationCallbackUserContext = this;
      fgConfig.frameGenerationCallback = [](ffxDispatchDescFrameGeneration* params, void* pUserCtx) -> ffxReturnCode_t
      { return reinterpret_cast<FSRFG_Vk*>(pUserCtx)->DispatchCallback(params); };
-@@ -931,7 +1295,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -931,7 +1309,15 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      // The begun command buffer is just reset on the next use
      if (result != FFX_API_RETURN_OK || !_isActive)
@@ -529,7 +551,7 @@ index d1e49c0f..b714dd8a 100644
  
      ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
      dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-@@ -979,6 +1351,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -979,6 +1365,14 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
      LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
                fIndex);
  
@@ -544,7 +566,7 @@ index d1e49c0f..b714dd8a 100644
      ImageBarrier(cmdBuffer, depth->image, depth->format, readLayout, depth->layout);
      ImageBarrier(cmdBuffer, velocity->image, velocity->format, readLayout, velocity->layout);
  
-@@ -1001,10 +1381,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
+@@ -1001,10 +1395,24 @@ VkSemaphore FSRFG_Vk::Dispatch(const VkPresentInfoKHR* pPresentInfo)
  
      if (auto submitResult = vkQueueSubmit(_gameQueue, 1, &submitInfo, _fence[fIndex]); submitResult != VK_SUCCESS)
      {
@@ -569,7 +591,7 @@ index d1e49c0f..b714dd8a 100644
      UiUnblendSubmitted(fIndex, unblended);
  
      return _preparedSemaphore[fIndex];
-@@ -1038,11 +1432,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
+@@ -1038,11 +1446,28 @@ ffxReturnCode_t FSRFG_Vk::DispatchCallback(ffxDispatchDescFrameGeneration* param
      {
          LOG_WARN("Cancel dispatch, frameID: {}", params->frameID);
          params->numGeneratedFrames = 0;
