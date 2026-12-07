@@ -40,6 +40,9 @@ int main(int argc,char** argv) {
         const auto stage = stageName == "render" ? ENDFIELD_AMD_RENDER
             : stageName == "upscaled" ? ENDFIELD_AMD_UPSCALED : ENDFIELD_AMD_PRESENT;
         const bool present = stage == ENDFIELD_AMD_PRESENT;
+        settings.renderPasses = stage == ENDFIELD_AMD_RENDER;
+        settings.upscaledPasses = stage == ENDFIELD_AMD_UPSCALED;
+        settings.presentPasses = present;
         const std::array<VkExtent2D,2> extents{{{displayWidth,displayHeight},{192,192}}};
         for (const auto& extent : extents) {
             const uint32_t width = extent.width;

@@ -28,6 +28,17 @@ void draw(reshade::api::effect_runtime*) {
     bool changed = ImGui::Checkbox("Neural Rendering",&enabled);
     ImGui::TextWrapped("%s", status);
     changed |= ImGui::Checkbox("Compare with original",&compare);
+    if (ImGui::CollapsingHeader("NR layers", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool render = settings.renderPasses != 0;
+        bool upscaled = settings.upscaledPasses != 0;
+        bool present = settings.presentPasses != 0;
+        changed |= ImGui::Checkbox("Render", &render);
+        changed |= ImGui::Checkbox("Upscaled", &upscaled);
+        changed |= ImGui::Checkbox("Present", &present);
+        settings.renderPasses = render;
+        settings.upscaledPasses = upscaled;
+        settings.presentPasses = present;
+    }
     if (ImGui::CollapsingHeader("NR resolution", ImGuiTreeNodeFlags_DefaultOpen)) {
         constexpr const char* names[]{"Full (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)"};
         constexpr uint32_t percents[]{100, 67, 58, 50};

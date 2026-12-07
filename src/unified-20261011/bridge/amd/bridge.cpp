@@ -22,7 +22,7 @@ constexpr uint32_t kCinematic = 2;
 constexpr VkImageUsageFlags kTransfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 constexpr VkImageSubresourceRange kRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 std::mutex settingsMutex;
-constexpr EndfieldAmdSettings defaults{0,0,50,2.f,1.5f,2.f,1,kCinematic,0.f,1,0};
+constexpr EndfieldAmdSettings defaults{0,0,50,2.f,1.5f,2.f,1,kCinematic,0.f,1,0,0,0,1};
 EndfieldAmdSettings settings = defaults;
 constexpr wchar_t kConfigSection[] = L"RenoDX.DLSS5";
 bool settingsLoaded = false;
@@ -83,9 +83,10 @@ float limitLook(float value, float fallback) {
     return std::isfinite(value) ? std::clamp(value, 0.f, 2.f) : fallback;
 }
 
-uint32_t readChoice(const std::filesystem::path& path, const wchar_t* key, uint32_t fallback) {
+uint32_t readChoice(const std::filesystem::path& path, const wchar_t* key, uint32_t fallback,
+                    uint32_t maxValue = 2) {
     const float value = readSetting(path, key, static_cast<float>(fallback));
-    return value >= 0 && value <= 2 && std::trunc(value) == value
+    return value >= 0 && value <= maxValue && std::trunc(value) == value
         ? static_cast<uint32_t>(value) : fallback;
 }
 
@@ -112,6 +113,9 @@ void loadSettings() {
         settings.skinStructure = std::clamp(readSetting(path, L"NRSkinStructure", defaults.skinStructure), -1.f, 1.f);
         settings.independentSkin = readSetting(path, L"NRSkinIndependent", defaults.independentSkin) != 0.f;
         settings.detailStability = readChoice(path, L"NRDetailStability", defaults.detailStability);
+        settings.renderPasses = readChoice(path, L"NRRenderPasses", defaults.renderPasses, 1);
+        settings.upscaledPasses = readChoice(path, L"NRUpscaledPasses", defaults.upscaledPasses, 1);
+        settings.presentPasses = readChoice(path, L"NRPresentPasses", defaults.presentPasses, 1);
     } catch (...) {
         settings = defaults;
     }
@@ -135,7 +139,10 @@ bool saveSettings() noexcept {
              << "NRStyle=" << settings.style << "\r\n"
              << "NRSkinStructure=" << settings.skinStructure << "\r\n"
              << "NRSkinIndependent=" << settings.independentSkin << "\r\n"
-             << "NRDetailStability=" << settings.detailStability << "\r\n";
+             << "NRDetailStability=" << settings.detailStability << "\r\n"
+             << "NRRenderPasses=" << settings.renderPasses << "\r\n"
+             << "NRUpscaledPasses=" << settings.upscaledPasses << "\r\n"
+             << "NRPresentPasses=" << settings.presentPasses << "\r\n";
         file.close();
         const bool saved = file && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
         if (!saved) DeleteFileW(temp.c_str());
@@ -423,8 +430,13 @@ void VKAPI_CALL setSettings(const EndfieldAmdSettings* value) {
         std::isfinite(value->skinStructure) ? std::clamp(value->skinStructure, -1.f, 1.f) : defaults.skinStructure,
         value->independentSkin != 0,
         value->detailStability <= 2 ? value->detailStability : defaults.detailStability,
+        std::min(value->renderPasses, 1u),
+        std::min(value->upscaledPasses, 1u),
+        std::min(value->presentPasses, 1u),
     };
     const bool changed = next.enabled != settings.enabled || next.modelPercent != settings.modelPercent ||
+        next.renderPasses != settings.renderPasses || next.upscaledPasses != settings.upscaledPasses ||
+        next.presentPasses != settings.presentPasses ||
         !sameLook(next, settings);
     settings = next;
     if (changed || settingsSaveFailed) settingsSaveFailed = !saveSettings();
@@ -456,7 +468,13 @@ uint32_t VKAPI_CALL record(void* instance,const EndfieldAmdFrame* frame,Endfield
     auto& b = *static_cast<Bridge*>(instance);
     EndfieldAmdSettings s{};
     getSettings(&s);
-    if (!s.enabled || s.compareOriginal || s.intensity == 0) {
+    uint32_t passes = 0;
+    switch (frame->stage) {
+        case ENDFIELD_AMD_RENDER: passes = s.renderPasses; break;
+        case ENDFIELD_AMD_UPSCALED: passes = s.upscaledPasses; break;
+        case ENDFIELD_AMD_PRESENT: passes = s.presentPasses; break;
+    }
+    if (!passes || !s.enabled || s.compareOriginal || s.intensity == 0) {
         b.resetHistory = true;
         setStatus("Showing original FSR frame");
         return 0;
