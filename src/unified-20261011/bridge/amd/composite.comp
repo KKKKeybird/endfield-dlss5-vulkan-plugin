@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// HUD blend ported from the Generic add-on's vk_prefg_compose.comp.slang.
 #version 450
 layout(local_size_x=8, local_size_y=8) in;
 layout(set=0, binding=0, rgba8) uniform readonly image2D realFrame;
@@ -7,8 +9,9 @@ layout(set=0, binding=3, rgba8) uniform writeonly image2D composed;
 layout(set=0, binding=4, std430) buffer Differences { uint count; } diff;
 layout(push_constant) uniform Region { ivec4 rect; uint compose; } pc;
 
-bool differs(ivec2 p) {
-    return any(greaterThan(abs(imageLoad(realFrame,p).rgb - imageLoad(scene,p).rgb),vec3(2.5/255.0)));
+float difference(vec3 a, vec3 b) {
+    vec3 delta = abs(a-b);
+    return max(delta.r,max(delta.g,delta.b));
 }
 
 void main() {
@@ -16,21 +19,27 @@ void main() {
     ivec2 size = imageSize(realFrame);
     if (any(greaterThanEqual(p,size))) return;
     bool inside = all(greaterThanEqual(p,pc.rect.xy)) && all(lessThan(p,pc.rect.xy+pc.rect.zw));
-    if (pc.compose == 0) {
-        if (inside && differs(p)) atomicAdd(diff.count,1);
-        return;
-    }
-    // Large disagreement is a conservative indication of a stale or differently graded scene.
-    bool accepted = diff.count < uint(pc.rect.z)*uint(pc.rect.w)/4u;
     vec4 present = imageLoad(realFrame,p);
     vec4 clean = imageLoad(scene,p);
-    vec4 result = inside && accepted ? imageLoad(enhanced,p) : clean;
-    imageStore(enhanced,p,result);
-    bool protect = false;
-    if (inside && accepted) {
-        for (int y=-1;y<=1;++y)
-            for (int x=-1;x<=1;++x)
-                protect = protect || differs(clamp(p+ivec2(x,y),ivec2(0),size-1));
+    float uiDifference = difference(present.rgb,clean.rgb);
+    if (pc.compose == 0) {
+        if (inside && uiDifference > 2.5/255.0) atomicAdd(diff.count,1);
+        return;
     }
-    imageStore(composed,p,inside && accepted && !protect ? vec4(result.rgb,present.a) : present);
+    float disagreement = float(diff.count)/(float(pc.rect.z)*float(pc.rect.w));
+    float sceneWeight = 1.0-smoothstep(0.15,0.25,disagreement);
+    if (!inside || sceneWeight == 0.0) {
+        imageStore(enhanced,p,clean);
+        imageStore(composed,p,present);
+        return;
+    }
+
+    // The original Vulkan path uses kPreFgUiFade = 0.25 for Endfield SDR.
+    // FSR-FG gets the clean enhanced scene, independently of the UI blend on the real frame.
+    const float uiFade = 0.25;
+    float uiWeight = clamp(1.0-uiDifference/uiFade,0.0,1.0);
+    vec4 neural = imageLoad(enhanced,p);
+    vec3 edit = (neural.rgb-clean.rgb)*sceneWeight;
+    imageStore(enhanced,p,vec4(clean.rgb+edit,neural.a));
+    imageStore(composed,p,vec4(clamp(present.rgb+edit*uiWeight,0.0,1.0),present.a));
 }
